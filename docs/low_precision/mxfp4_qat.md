@@ -26,6 +26,7 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 actor_rollout_ref.rollout.quantization:
   linear: null
   moe: MXFP4
+  # moe_activation: bf16   # optional: BF16 expert inputs (W4A16), with qat.mode: mxfp4_w4a16
 
 # optional: MXFP4 QAT on the routed experts
 actor_rollout_ref.actor.megatron.qat:
@@ -46,6 +47,10 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- `moe_activation: bf16` serves the MXFP4 experts with BF16 inputs (W4A16), and the QAT mode `mxfp4_w4a16`
+  fake-quantizes only their weights; verl refuses a QAT mode that does not match the rollout quantization. The W4A16
+  rollout is implemented for ROCm; on CUDA such experts are left to vLLM's compressed-tensors MXFP4 MoE method,
+  untested with verl.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
