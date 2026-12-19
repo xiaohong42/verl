@@ -1,0 +1,197 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Qwen3-MoE forward over a Megatron-Core ``GPTModel``'s own parameters, built from the zero mismatch operators.
+
+The steps are those of vLLM's ``Qwen3MoeForCausalLM`` (layer structure, order of the fused residual adds, BF16
+logits, float32 log-softmax), each through the operator in :mod:`.ops` that calls vLLM's kernel, so the log-probs are
+bitwise equal to the rollout's. The weights are the MCore parameters themselves, read at every call: the QKV weight is
+re-laid out from MCore's interleaved query groups to vLLM's [q | k | v] inside the autograd graph, and every expert gets
+its own gradient, so the backward reaches the parameters (and MCore's DDP gradient hooks) as MCore's forward would.
+
+Supported: tensor, pipeline, context and expert parallel size 1; the Transformer Engine layer spec verl builds (input
+norm fused into ``linear_qkv``, grouped or sequential experts); the router of Qwen3-MoE (softmax top-k renormalized
+over the top k, no shared experts). MCore's micro-batch load-balancing loss is reproduced, from the BF16 router logits,
+so that training gets the same auxiliary gradient as with MCore's forward.
+"""
+
+import functools
+
+import torch
+import torch.nn.functional as F
+
+from . import ops
+
+
+def _unsupported(model) -> list[str]:
+    from megatron.core import parallel_state as mpu
+
+    c = model.config
+    checks = {
+        "tensor, pipeline, context and expert parallel size 1": (
+            mpu.get_tensor_model_parallel_world_size(),
+            mpu.get_pipeline_model_parallel_world_size(),
+            mpu.get_context_parallel_world_size(),
+            mpu.get_expert_model_parallel_world_size(),
+        )
+        == (1, 1, 1, 1),
+        "an MoE MLP in every layer": all(hasattr(layer.mlp, "router") for layer in model.decoder.layers),
+        "no shared experts": getattr(c, "moe_shared_expert_intermediate_size", None) is None,
+        "softmax routing renormalized over the top k": c.moe_router_score_function == "softmax"
+        and not c.moe_router_pre_softmax
+        and c.moe_router_topk_scaling_factor is None
+        and c.moe_router_num_groups is None,
+        "no router z-loss, expert bias, capacity factor or input jitter": not c.moe_z_loss_coeff
+        and not c.moe_router_enable_expert_bias
+        and c.moe_expert_capacity_factor is None
+        and c.moe_input_jitter_eps is None,
+        "no load-balancing loss other than 'aux_loss'": all(
+            model.decoder.layers[0].mlp.router.get_aux_loss_coeff(kind) == 0
+            for kind in ("seq_aux_loss", "global_aux_loss")
+        ),
+        "no dropout": c.hidden_dropout == 0 and c.attention_dropout == 0,
+        "separate embedding and output weights": not model.share_embeddings_and_output_weights,
+        "per-micro-batch loss scaling (calculate_per_token_loss off)": not c.calculate_per_token_loss,
+        "QK layernorm": c.qk_layernorm,
+    }
+    return [name for name, ok in checks.items() if not ok]
+
+
+def check_supported(model) -> None:
+    """Raise ``NotImplementedError`` listing what ``model`` (an unwrapped ``GPTModel``) needs that is not supported."""
+    missing = _unsupported(model)
+    if missing:
+        raise NotImplementedError(f"zero mismatch Qwen3-MoE forward requires: {'; '.join(missing)}")
+
+
+@functools.cache
+def _cos_sin_cache(device: torch.device, head_dim: int, max_position: int, rope_parameters: tuple) -> torch.Tensor:
+    """vLLM's RoPE table, built by vLLM's own class on ``device`` as the rollout builds it (the table is computed on
+    the device the model is created on, and host and device can round some entries differently)."""
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    with torch.device(device):
+        rope = get_rope(
+            head_dim, max_position=max_position, rope_parameters=dict(rope_parameters), dtype=torch.bfloat16
+        )
+    if rope.cos_sin_cache.device != device:
+        raise RuntimeError(f"vLLM returned a RoPE table built on {rope.cos_sin_cache.device}, expected {device}")
+    return rope.cos_sin_cache
+
+
+def cos_sin_cache(hf_config, head_dim: int, device: torch.device) -> torch.Tensor:
+    """The rollout's RoPE table for ``hf_config``."""
+    rope_parameters = getattr(hf_config, "rope_parameters", None) or {"rope_theta": hf_config.rope_theta}
+    key = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in rope_parameters.items()))
+    return _cos_sin_cache(device, head_dim, hf_config.max_position_embeddings, key)
+
+
+def qkv_weight(weight: torch.Tensor, num_heads: int, num_kv_heads: int, head_dim: int) -> torch.Tensor:
+    """MCore's fused QKV weight, whose rows go query group by query group (the group's query heads, its key head, its
+    value head), in vLLM's order: all query heads, all key heads, all value heads. Rows are only moved."""
+    per_group = num_heads // num_kv_heads
+    w = weight.view(num_kv_heads, per_group + 2, head_dim, -1)
+    return torch.cat(
+        [
+            w[:, :per_group].reshape(num_heads * head_dim, -1),
+            w[:, per_group].reshape(num_kv_heads * head_dim, -1),
+            w[:, per_group + 1].reshape(num_kv_heads * head_dim, -1),
+        ]
+    )
+
+
+def expert_weights(experts, num_experts: int) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Per-expert fc1 ([2 I, H], gate rows then up rows, as vLLM's w13) and fc2 ([H, I]) parameters of MCore's grouped
+    (``weight<e>`` of Transformer Engine's GroupedLinear) or sequential experts."""
+    if hasattr(experts, "linear_fc1"):
+        return (
+            [getattr(experts.linear_fc1, f"weight{e}") for e in range(num_experts)],
+            [getattr(experts.linear_fc2, f"weight{e}") for e in range(num_experts)],
+        )
+    return [m.linear_fc1.weight for m in experts.local_experts], [m.linear_fc2.weight for m in experts.local_experts]
+
+
+def _attach_load_balancing_loss(router, router_logits, topk_weights, topk_ids):
+    """MCore's 'aux_loss' (Switch load balancing over the micro-batch), attached to the routing weights the way MCore's
+    router attaches it to its probabilities: its gradient, scaled like the main loss's, joins in the backward."""
+    coeff = router.get_aux_loss_coeff("aux_loss")
+    if coeff == 0:
+        return topk_weights
+    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler, switch_load_balancing_loss_func
+
+    num_experts = router_logits.shape[1]
+    aux_loss = switch_load_balancing_loss_func(
+        probs=torch.softmax(router_logits, dim=-1, dtype=torch.float32),
+        tokens_per_expert=torch.bincount(topk_ids.reshape(-1).long(), minlength=num_experts),
+        total_num_tokens=router_logits.shape[0],
+        topk=topk_ids.shape[1],
+        num_experts=num_experts,
+        moe_aux_loss_coeff=coeff,
+        fused=router.config.moe_router_fusion,
+    )
+    return MoEAuxLossAutoScaler.apply(topk_weights, aux_loss)
+
+
+def _decoder_layer(layer, h, residual, positions, cu_seqlens, seq_lens, cos_sin, with_aux_loss):
+    c = layer.config
+    attn, mlp = layer.self_attention, layer.mlp
+    nq, nkv, hd, eps = c.num_attention_heads, c.num_query_groups, c.kv_channels, c.layernorm_epsilon
+    T = h.shape[0]
+    if residual is None:
+        x, residual = ops.rms_norm(h, attn.linear_qkv.layer_norm_weight, eps), h
+    else:
+        x, residual = ops.add_rms_norm(h, residual, attn.linear_qkv.layer_norm_weight, eps)
+    qkv = ops.linear(x, qkv_weight(attn.linear_qkv.weight, nq, nkv, hd))
+    q, k, v = qkv.split([nq * hd, nkv * hd, nkv * hd], dim=-1)
+    q = ops.rms_norm(q.reshape(T, nq, hd), attn.q_layernorm.weight, eps).reshape(T, nq * hd)
+    k = ops.rms_norm(k.reshape(T, nkv, hd), attn.k_layernorm.weight, eps).reshape(T, nkv * hd)
+    q, k = ops.rotary_embedding(q, k, positions, cos_sin, hd)
+    o = ops.attention(
+        q.view(T, nq, hd), k.view(T, nkv, hd), v.reshape(T, nkv, hd).contiguous(), cu_seqlens, seq_lens, hd**-0.5
+    )
+    x = ops.linear(o.view(T, nq * hd), attn.linear_proj.weight)
+    x, residual = ops.add_rms_norm(x, residual, layer.pre_mlp_layernorm.weight, eps)
+    router_logits = ops.linear(x, mlp.router.weight)
+    topk_weights, topk_ids = ops.topk_softmax(router_logits, c.moe_router_topk)
+    if with_aux_loss:
+        topk_weights = _attach_load_balancing_loss(mlp.router, router_logits, topk_weights, topk_ids)
+    fc1, fc2 = expert_weights(mlp.experts, c.num_moe_experts)
+    return ops.fused_moe(x, topk_weights, topk_ids, fc1, fc2), residual
+
+
+def forward(
+    model,
+    hf_config,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_lens: list[int],
+    targets: torch.Tensor,
+    vocab_size: int,
+    calculate_entropy: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Log-probs (float32 [T]) of ``targets`` at every position of the packed sequences ``input_ids`` [T] (positions
+    [T], ``cu_seqlens`` int32 offsets, ``seq_lens`` their differences), and the entropies if asked (no gradient).
+
+    ``model`` is the unwrapped ``GPTModel``. Logits from column ``vocab_size`` on are masked as the rollout masks the
+    tokenizer's out-of-vocabulary tail. With grad enabled in train mode, the backward accumulates into the parameters'
+    gradients and MCore's load-balancing loss joins it."""
+    c = model.config
+    cos_sin = cos_sin_cache(hf_config, c.kv_channels, input_ids.device)
+    with_aux_loss = model.training and torch.is_grad_enabled()
+    h = F.embedding(input_ids, model.embedding.word_embeddings.weight)
+    residual = None
+    for layer in model.decoder.layers:
+        h, residual = _decoder_layer(layer, h, residual, positions, cu_seqlens, seq_lens, cos_sin, with_aux_loss)
+    h, _ = ops.add_rms_norm(h, residual, model.decoder.final_layernorm.weight, c.layernorm_epsilon)
+    return ops.token_logprobs(h, model.output_layer.weight, targets, vocab_size, calculate_entropy)
