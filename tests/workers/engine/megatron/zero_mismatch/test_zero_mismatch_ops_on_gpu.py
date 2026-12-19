@@ -218,7 +218,14 @@ def test_topk_softmax():
     check_grad("topk_softmax.logits", logits.grad, dlogits)
 
 
-def test_fused_moe():
+@pytest.mark.parametrize("backend", ["default", "primus_turbo", "torch", "loop"])
+def test_fused_moe(backend, monkeypatch):
+    if backend == "primus_turbo" and ops._primus_turbo_grouped_gemm() is None:
+        pytest.skip("Primus-Turbo is not installed")
+    if backend == "torch" and not hasattr(torch, "_grouped_mm"):
+        pytest.skip("needs torch._grouped_mm")
+    if backend != "default":
+        monkeypatch.setattr(ops, "expert_matmul_backend", lambda x: backend)
     torch.manual_seed(6)
     T = sum(SEQ_LENS)
     x = _randn(T, H)
@@ -237,12 +244,13 @@ def test_fused_moe():
         return ops.fused_moe_reference(x, topk_weights, topk_ids, weights[:E], weights[E:])
 
     (ref,), grads = _float64_grads(reference, (x, topk_weights, *w1, *w2), (g,))
+    print(f"[zero-mismatch-ops] fused_moe backward on {ops.expert_matmul_backend(x)}")
     check_forward("fused_moe", out, ref)
     check_grad("fused_moe.x", x.grad, grads[0])
     check_grad("fused_moe.topk_weights", topk_weights.grad, grads[1])
-    for w in (w1[0], w2[0]):
+    for w, ref_grad in ((w1[0], grads[2]), (w2[0], grads[E + 2])):
         assert w.grad is None or not w.grad.any(), "the expert with no token got a gradient"
-    assert grads[2] is None and grads[E + 2] is None
+        assert ref_grad is None or not ref_grad.any()
     check_grad("fused_moe.w1", torch.stack([w.grad for w in w1[1:]]), torch.stack(grads[3 : E + 2]))
     check_grad("fused_moe.w2", torch.stack([w.grad for w in w2[1:]]), torch.stack(grads[E + 3 :]))
 

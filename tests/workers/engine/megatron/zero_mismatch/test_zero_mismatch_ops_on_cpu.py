@@ -86,7 +86,7 @@ def _check(op_out, op_inputs, reference, ref_inputs=None, grads=None):
             torch.testing.assert_close(o.double(), r.detach(), atol=TOL, rtol=TOL)
     for x, rg in zip(op_inputs, ref_grads, strict=True):
         if rg is None:
-            assert x.grad is None
+            assert x.grad is None or not x.grad.any()
         else:
             torch.testing.assert_close(x.grad.double(), rg, atol=TOL, rtol=TOL)
 
@@ -167,7 +167,7 @@ def test_fused_moe_per_expert_grads():
         return ops.fused_moe_reference(x, w, ids, weights[:E], weights[E:])
 
     _check(out, [x, w, *w1, *w2], reference)
-    assert w1[3].grad is None and w2[3].grad is None
+    assert not w1[3].grad.any() and not w2[3].grad.any()
 
 
 def test_fused_moe_reference_matches_dense():
@@ -265,7 +265,8 @@ def test_install_replaces_fused_forward(monkeypatch):
     assert models.get_mcore_forward_fused_model_engine_fn is zm_forward.get_forward_fn
 
 
-def test_fused_moe_reference_grouped_matches_loop(monkeypatch):
+@pytest.mark.skipif(not hasattr(torch, "_grouped_mm"), reason="needs torch._grouped_mm")
+def test_fused_moe_backward_grouped_matches_loop(monkeypatch):
     torch.manual_seed(3)
     T, Hd, inter, E, K = 12, 16, 8, 6, 2
     logits = torch.randn(T, E)
@@ -274,16 +275,13 @@ def test_fused_moe_reference_grouped_matches_loop(monkeypatch):
     x = torch.randn(T, Hd).bfloat16()
     w1 = [(torch.randn(2 * inter, Hd) * 0.3).bfloat16() for _ in range(E)]
     w2 = [(torch.randn(Hd, inter) * 0.3).bfloat16() for _ in range(E)]
+    grad = torch.randn(T, Hd).bfloat16()
 
-    def run(grouped):
-        monkeypatch.setattr(ops, "_grouped_mm_supported", lambda t: grouped)
-        leaves = [t.clone().requires_grad_() for t in (x, w, *w1, *w2)]
-        out = ops.fused_moe_reference(leaves[0], leaves[1], ids, leaves[2 : E + 2], leaves[E + 2 :])
-        out.float().pow(2).sum().backward()
-        return out, [t.grad if t.grad is not None else torch.zeros_like(t) for t in leaves]
+    def run(backend):
+        monkeypatch.setattr(ops, "expert_matmul_backend", lambda t: backend)
+        return ops.fused_moe_backward(grad, x, w, ids, w1, w2)
 
-    out_loop, grads_loop = run(False)
-    out_grouped, grads_grouped = run(True)
-    torch.testing.assert_close(out_grouped, out_loop)
+    grads_loop, grads_grouped = run("loop"), run("torch")
     for a, b in zip(grads_grouped, grads_loop, strict=True):
         torch.testing.assert_close(a, b)
+    assert not grads_grouped[2][2].any() and not grads_grouped[3][2].any()
