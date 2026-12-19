@@ -63,6 +63,9 @@ MOE_ACTIVATIONS: dict[str, str] = {
     "nvfp4_per_token": "NVFP4",
     # MXFP4 expert weights with BF16 expert inputs (W4A16)
     "bf16": "MXFP4",
+    # MXFP4 expert weights with dynamically quantized MXFP4 expert inputs (W4A4): compressed-tensors' own MXFP4
+    # preset, which routed-expert MXFP4 training (override_transformer_config.fp4_recipe=mxfp4) runs as well
+    "mxfp4": "MXFP4",
 }
 
 # The only activation scheme verl runs for these presets, and their default:
@@ -72,7 +75,7 @@ _REQUIRED_MOE_ACTIVATIONS: dict[str, str] = {"NVFP4": "nvfp4_per_token"}
 # ModelOpt QAT modes of the optional (preset, moe_activation) variants.
 _OPTIONAL_ACTIVATION_QAT_MODES: dict[tuple[str, str], str] = {("MXFP4", "bf16"): "mxfp4_w4a16"}
 
-_MXFP4_VARIANTS = {("MXFP4", None), ("MXFP4", "bf16")}
+_MXFP4_VARIANTS = {("MXFP4", None), ("MXFP4", "bf16"), ("MXFP4", "mxfp4")}
 
 # Layers that stay in high precision regardless of model. Patterns must start
 # with "re:": vLLM rewrites plain dotted names through the model's
@@ -134,6 +137,8 @@ def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional
         return scheme.model_copy(update={"input_activations": inputs})
     if moe_activation == "bf16":
         return scheme.model_copy(update={"input_activations": None})
+    if moe_activation == "mxfp4":
+        return scheme
     if preset == "MXFP4":
         mxfp8 = preset_name_to_scheme("MXFP8", targets)
         scheme = scheme.model_copy(update={"input_activations": mxfp8.input_activations})
