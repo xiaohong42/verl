@@ -244,12 +244,14 @@ def fused_moe_reference(
 
 
 @functools.cache
-def _primus_turbo_grouped_gemm() -> SimpleNamespace | None:
-    """Primus-Turbo's BF16 grouped GEMMs on its Triton backend, which ROCm training images ship, or None."""
+def _primus_turbo() -> SimpleNamespace | None:
+    """Primus-Turbo's BF16 grouped GEMMs (Triton backend) and fused SwiGLU-with-probabilities kernels, which ROCm
+    training images ship, or None."""
     if not torch.version.hip:
         return None
     try:
         from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.activation.swiglu_impl import swiglu_bwd_with_probs, swiglu_fwd_with_probs
         from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
             grouped_gemm_impl,
             grouped_gemm_variable_k_impl,
@@ -264,23 +266,25 @@ def _primus_turbo_grouped_gemm() -> SimpleNamespace | None:
         weight_grad=lambda a, b, lens, offsets: grouped_gemm_variable_k_impl(
             a, b, lens, offsets, True, False, False, None, backend
         ),
+        swiglu=swiglu_fwd_with_probs,
+        swiglu_backward=swiglu_bwd_with_probs,
     )
 
 
 def expert_matmul_backend(x: torch.Tensor) -> str:
-    """How the MoE backward runs the experts' matmuls of a projection over the rows of ``x``'s dtype and device:
-    ``"primus_turbo"`` (BF16 on ROCm, when installed: on gfx950 its grouped GEMM takes half the time of
-    ``torch._grouped_mm``, which ROCm runs one group at a time), ``"torch"`` (``torch._grouped_mm``, BF16 on other
-    accelerators) or ``"loop"`` (one matmul per expert: float32 and float64, CPU)."""
+    """How the MoE backward runs the experts over the rows of ``x``'s dtype and device: ``"primus_turbo"`` (BF16 on
+    ROCm, when installed: on gfx950 its grouped GEMM takes half the time of ``torch._grouped_mm``, which ROCm runs one
+    group at a time, and it fuses the SwiGLU), ``"torch"`` (``torch._grouped_mm``, BF16 on other accelerators) or
+    ``"loop"`` (one matmul per expert: float32 and float64, CPU)."""
     if x.device.type == "cpu" or x.dtype != torch.bfloat16:
         return "loop"
-    if _primus_turbo_grouped_gemm() is not None:
+    if _primus_turbo() is not None:
         return "primus_turbo"
     return "torch" if hasattr(torch, "_grouped_mm") else "loop"
 
 
 class ExpertGroups:
-    """Rows sorted by expert, ``counts[e]`` of them for expert ``e``, and the experts' matmuls over them."""
+    """Rows sorted by expert, ``counts[e]`` of them for expert ``e``, and the experts' computations over them."""
 
     def __init__(self, counts: torch.Tensor, backend: str):
         self.backend = backend
@@ -295,7 +299,7 @@ class ExpertGroups:
     def matmul(self, a: torch.Tensor, w: torch.Tensor, transpose_w: bool) -> torch.Tensor:
         """``out[rows of e] = a[rows of e] @ (w[e].T if transpose_w else w[e])``; ``w`` stacks the experts' weights."""
         if self.backend == "primus_turbo":
-            return _primus_turbo_grouped_gemm().matmul(a, w, self.lens, self.offsets, transpose_w)
+            return _primus_turbo().matmul(a, w, self.lens, self.offsets, transpose_w)
         if self.backend == "torch":
             return torch._grouped_mm(a, w.transpose(1, 2) if transpose_w else w, offs=self.ends)
         return torch.cat([ae @ (w[e].t() if transpose_w else w[e]) for e, ae in enumerate(a.split(self.sizes))])
@@ -303,10 +307,32 @@ class ExpertGroups:
     def weight_grad(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``out[e] = a[rows of e].T @ b[rows of e]``, zero for an expert without rows."""
         if self.backend == "primus_turbo":
-            return _primus_turbo_grouped_gemm().weight_grad(a, b, self.lens, self.offsets)
+            return _primus_turbo().weight_grad(a, b, self.lens, self.offsets)
         if self.backend == "torch":
             return torch._grouped_mm(a.t(), b, offs=self.ends)
         return torch.stack([ae.t() @ be for ae, be in zip(a.split(self.sizes), b.split(self.sizes), strict=True)])
+
+    def weighted_swiglu(self, h: torch.Tensor, row_weight: torch.Tensor) -> torch.Tensor:
+        """``silu(gate) * up * row_weight`` of every row of ``h`` (gate columns, then up), in ``h``'s dtype."""
+        if self.backend == "primus_turbo":
+            return _primus_turbo().swiglu(h, row_weight)
+        gate, up = _upcast(h).chunk(2, dim=-1)
+        return (F.silu(gate) * up * row_weight.unsqueeze(1)).to(h.dtype)
+
+    def weighted_swiglu_backward(
+        self, grad: torch.Tensor, h: torch.Tensor, row_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gradients of :meth:`weighted_swiglu` for ``grad``: ``h``'s (in its dtype) and ``row_weight``'s."""
+        if self.backend == "primus_turbo":
+            return _primus_turbo().swiglu_backward(grad, h, row_weight)
+        gate, up = _upcast(h).chunk(2, dim=-1)
+        sig = torch.sigmoid(gate)
+        silu = gate * sig
+        g = _upcast(grad)
+        grad_row_weight = (g * silu * up).sum(-1)
+        g = g * row_weight.unsqueeze(1)
+        dh = torch.cat([g * up * sig * (1 + gate * (1 - sig)), g * silu], dim=-1)
+        return dh.to(h.dtype), grad_row_weight
 
 
 def fused_moe_backward(
@@ -319,32 +345,29 @@ def fused_moe_backward(
     need_weight_grads: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Gradients of :func:`fused_moe_reference` for the upstream gradient ``grad``, in closed form: x, topk_weights,
-    then the stacked w1 and w2 gradients (zero for an expert without tokens; None unless ``need_weight_grads``). The
-    activation and the sums run in float32 for 16-bit inputs, the matmuls on :func:`expert_matmul_backend`."""
+    then the stacked w1 and w2 gradients (zero for an expert without tokens; None unless ``need_weight_grads``).
+
+    The routing weight scales each row before the down projection, so the gate/up projection is recomputed and the
+    down projection is not. The activation and the sums over a token's experts run in float32 for 16-bit inputs; the
+    matmuls and the activation on :func:`expert_matmul_backend`."""
     num_tokens, top_k = topk_ids.shape
     acc = _upcast(x).dtype
     flat = topk_ids.reshape(-1).long()
     order = torch.argsort(flat, stable=True)
-    token = order // top_k
     groups = ExpertGroups(torch.bincount(flat, minlength=len(w1)), expert_matmul_backend(x))
     w1s, w2s = torch.stack(list(w1)), torch.stack(list(w2))
-    xs = x[token]
-    gate, up = _upcast(groups.matmul(xs, w1s, transpose_w=True)).chunk(2, dim=-1)
-    sig = torch.sigmoid(gate)
-    silu = gate * sig
-    # the down projection's input, as the forward rounds it
-    act = _upcast((silu * up).to(x.dtype))
-    row_weight = topk_weights.reshape(-1)[order].to(acc).unsqueeze(1)
-    g = grad[token].to(x.dtype)
-    g_act = _upcast(groups.matmul(g, w2s, transpose_w=False))
-    grad_topk = torch.empty(flat.shape, dtype=acc, device=x.device).index_copy_(0, order, (g_act * act).sum(-1))
-    dw2 = groups.weight_grad(g, (act * row_weight).to(x.dtype)) if need_weight_grads else None
-    d_act = g_act.mul_(row_weight)
-    dh = torch.cat([d_act * up * sig * (1 + gate * (1 - sig)), d_act * silu], dim=-1).to(x.dtype)
+    xs = x[order // top_k]
+    h = groups.matmul(xs, w1s, transpose_w=True)
+    row_weight = topk_weights.reshape(-1)[order].to(acc)
+    g = grad[order // top_k].to(x.dtype)
+    dw2 = groups.weight_grad(g, groups.weighted_swiglu(h, row_weight)) if need_weight_grads else None
+    dh, grad_rows = groups.weighted_swiglu_backward(groups.matmul(g, w2s, transpose_w=False), h, row_weight)
     dw1 = groups.weight_grad(dh, xs) if need_weight_grads else None
-    dx = torch.zeros(num_tokens, x.shape[1], dtype=acc, device=x.device)
-    dx.index_add_(0, token, _upcast(groups.matmul(dh, w1s, transpose_w=False)))
-    return dx.to(x.dtype), grad_topk.view(num_tokens, top_k).to(topk_weights.dtype), dw1, dw2
+    # every token has top_k rows: sum them in the token's order rather than scatter-adding
+    unsort = torch.empty_like(order)
+    unsort[order] = torch.arange(len(order), device=order.device)
+    dx = groups.matmul(dh, w1s, transpose_w=False)[unsort].view(num_tokens, top_k, -1).sum(1, dtype=acc)
+    return dx.to(x.dtype), grad_rows[unsort].view(num_tokens, top_k).to(topk_weights.dtype), dw1, dw2
 
 
 def token_logprobs_reference(

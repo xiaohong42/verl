@@ -220,7 +220,7 @@ def test_topk_softmax():
 
 @pytest.mark.parametrize("backend", ["default", "primus_turbo", "torch", "loop"])
 def test_fused_moe(backend, monkeypatch):
-    if backend == "primus_turbo" and ops._primus_turbo_grouped_gemm() is None:
+    if backend == "primus_turbo" and ops._primus_turbo() is None:
         pytest.skip("Primus-Turbo is not installed")
     if backend == "torch" and not hasattr(torch, "_grouped_mm"):
         pytest.skip("needs torch._grouped_mm")
