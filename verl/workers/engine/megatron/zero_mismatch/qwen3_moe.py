@@ -75,25 +75,21 @@ def check_supported(model) -> None:
 
 
 @functools.cache
-def _cos_sin_cache(device: torch.device, head_dim: int, max_position: int, rope_parameters: tuple) -> torch.Tensor:
-    """vLLM's RoPE table, built by vLLM's own class on ``device`` as the rollout builds it (the table is computed on
-    the device the model is created on, and host and device can round some entries differently)."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
-
-    with torch.device(device):
-        rope = get_rope(
-            head_dim, max_position=max_position, rope_parameters=dict(rope_parameters), dtype=torch.bfloat16
-        )
-    if rope.cos_sin_cache.device != device:
-        raise RuntimeError(f"vLLM returned a RoPE table built on {rope.cos_sin_cache.device}, expected {device}")
-    return rope.cos_sin_cache
+def _cos_sin_cache(device: torch.device, head_dim: int, max_position: int, base: float) -> torch.Tensor:
+    """vLLM's default RoPE table (``RotaryEmbeddingBase._compute_cos_sin_cache``, then cast to BF16), computed on
+    ``device`` as the rollout computes it on the device it builds the model on: host and device round a few entries
+    differently."""
+    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float, device=device) / head_dim))
+    freqs = torch.einsum("i,j -> ij", torch.arange(max_position, dtype=torch.float, device=device), inv_freq)
+    return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(torch.bfloat16)
 
 
 def cos_sin_cache(hf_config, head_dim: int, device: torch.device) -> torch.Tensor:
-    """The rollout's RoPE table for ``hf_config``."""
-    rope_parameters = getattr(hf_config, "rope_parameters", None) or {"rope_theta": hf_config.rope_theta}
-    key = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in rope_parameters.items()))
-    return _cos_sin_cache(device, head_dim, hf_config.max_position_embeddings, key)
+    """The rollout's RoPE table for ``hf_config`` (default RoPE only)."""
+    rope = getattr(hf_config, "rope_parameters", None) or {"rope_theta": hf_config.rope_theta}
+    if rope.get("rope_type", "default") != "default" or rope.get("partial_rotary_factor", 1.0) != 1.0:
+        raise NotImplementedError(f"zero mismatch forward supports the default full RoPE, not {rope}")
+    return _cos_sin_cache(device, head_dim, hf_config.max_position_embeddings, float(rope["rope_theta"]))
 
 
 def qkv_weight(weight: torch.Tensor, num_heads: int, num_kv_heads: int, head_dim: int) -> torch.Tensor:

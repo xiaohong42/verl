@@ -155,11 +155,20 @@ def test_add_rms_norm():
     check_grad("add_rms_norm.weight", w.grad, dw)
 
 
+def test_rope_table_is_vllms():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    device = torch.empty(0, device=DEVICE).device
+    with set_current_vllm_config(VllmConfig()), torch.device(device):
+        rope = get_rope(HD, max_position=40960, rope_parameters={"rope_theta": 1e6}, dtype=torch.bfloat16)
+    assert torch.equal(_cos_sin_cache(device, HD, 40960, 1e6), rope.cos_sin_cache)
+
+
 def test_rotary_embedding():
     torch.manual_seed(3)
     _, positions, T = _packed()
-    device = torch.empty(0, device=DEVICE).device
-    cache = _cos_sin_cache(device, HD, 40960, (("rope_theta", 1e6), ("rope_type", "default")))
+    cache = _cos_sin_cache(torch.empty(0, device=DEVICE).device, HD, 40960, 1e6)
     q, k = _randn(T, NQ * HD), _randn(T, NKV * HD)
     q_out, k_out = ops.rotary_embedding(q, k, positions, cache, HD)
     gq, gk = torch.randn_like(q_out), torch.randn_like(k_out)
