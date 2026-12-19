@@ -170,6 +170,69 @@ def test_fused_moe_per_expert_grads():
     assert not w1[3].grad.any() and not w2[3].grad.any()
 
 
+def test_fused_moe_stack_fake_quant_passes_gradients_through():
+    torch.manual_seed(4)
+    T, Hd, inter, E, K = 10, 16, 6, 5, 2
+    x = _leaf(T, Hd)
+    w, ids = _kernel_topk_softmax(torch.randn(T, E), K)
+    w = w.requires_grad_()
+    w1 = [_leaf(2 * inter, Hd) for _ in range(E)]
+    w2 = [_leaf(Hd, inter) for _ in range(E)]
+
+    def grid(weights):
+        return torch.stack(weights).mul(4).round().div(4)
+
+    out = ops.fused_moe(x, w, ids, w1, w2, grid)
+    g = torch.randn_like(out)
+    out.backward(g)
+    # the experts ran on the quantized weights, whose gradients the per-expert weights get as they are
+    q1 = [t.double().requires_grad_() for t in grid(tuple(t.detach() for t in w1)).unbind()]
+    q2 = [t.double().requires_grad_() for t in grid(tuple(t.detach() for t in w2)).unbind()]
+    xr, wr = x.detach().double().requires_grad_(), w.detach().double().requires_grad_()
+    ref = ops.fused_moe_reference(xr, wr, ids, q1, q2)
+    ref.backward(g.double())
+    torch.testing.assert_close(out.double(), ref.detach(), atol=TOL, rtol=TOL)
+    for got, want in zip([x, w, *w1, *w2], [xr, wr, *q1, *q2], strict=True):
+        torch.testing.assert_close(got.grad.double(), want.grad, atol=TOL, rtol=TOL)
+
+
+def test_expert_weight_stack_follows_qat(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from verl.workers.engine.megatron.zero_mismatch import qwen3_moe
+
+    def quantizer(enabled, backend="verl_mxfp4"):
+        return SimpleNamespace(is_enabled=enabled, backend=backend, fake_quant=True)
+
+    def fp4_grouped_fake_quant(weights):
+        raise AssertionError("not called here")
+
+    monkeypatch.setitem(
+        sys.modules, "verl.workers.qat.fp4", SimpleNamespace(fp4_grouped_fake_quant=fp4_grouped_fake_quant)
+    )
+    layout = {}
+    monkeypatch.setattr(qwen3_moe, "_quantizers", lambda module: layout[module])
+    bf16, mxfp4, partial, w4a8 = (torch.nn.Module() for _ in range(4))
+    layout[bf16] = {"linear_fc1.weight_quantizer.0": quantizer(False), "linear_fc1.input_quantizer": quantizer(False)}
+    layout[mxfp4] = {f"linear_fc{i}.weight_quantizer.{e}": quantizer(True) for i in (1, 2) for e in range(3)}
+    layout[partial] = {
+        "linear_fc1.weight_quantizer.0": quantizer(True),
+        "linear_fc1.weight_quantizer.1": quantizer(False),
+    }
+    assert qwen3_moe.expert_weight_stack(bf16) is torch.stack
+    assert qwen3_moe.expert_weight_stack(mxfp4) is fp4_grouped_fake_quant
+    with pytest.raises(NotImplementedError, match="all or none"):
+        qwen3_moe.expert_weight_stack(partial)
+    model = torch.nn.Module()
+    layout[model] = {f"decoder.layers.0.mlp.experts.{n}": q for n, q in layout[mxfp4].items()}
+    assert qwen3_moe._quantizers_supported(model)
+    layout[w4a8] = layout[model] | {"decoder.layers.0.mlp.experts.linear_fc1.input_quantizer": quantizer(True, "mxfp8")}
+    assert not qwen3_moe._quantizers_supported(w4a8)
+    layout[model]["decoder.layers.0.self_attention.linear_qkv.weight_quantizer"] = quantizer(True)
+    assert not qwen3_moe._quantizers_supported(model)
+
+
 def test_fused_moe_reference_matches_dense():
     torch.manual_seed(1)
     T, Hd, inter, E, K = 8, 12, 5, 4, 2

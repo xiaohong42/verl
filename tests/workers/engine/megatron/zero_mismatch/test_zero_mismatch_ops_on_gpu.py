@@ -255,6 +255,37 @@ def test_fused_moe(backend, monkeypatch):
     check_grad("fused_moe.w2", torch.stack([w.grad for w in w2[1:]]), torch.stack(grads[E + 3 :]))
 
 
+def test_mxfp4_fake_quant_is_the_rollouts_dequantized_experts():
+    """Under MXFP4 weight QAT the experts run on verl's fake quantization of their weights; the MXFP4 rollout runs on
+    vLLM's dequantization (quark's, and its routed-expert kernel) of verl's MXFP4 export of the same weights. Both must
+    be the same BF16 values, bit for bit."""
+    pytest.importorskip("tilelang")
+    pytest.importorskip("quark")
+    from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import dequant_routed_mxfp4
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequant_mxfp4
+
+    from verl.workers.qat.fp4 import fp4_grouped_fake_quant, fp4_quant
+
+    torch.manual_seed(8)
+    for rows, cols in ((2 * INTER, H), (H, INTER)):
+        weights = [(torch.randn(rows, cols, device=DEVICE) * 0.02).bfloat16() for _ in range(E)]
+        weights[1][0].zero_()
+        weights[2][0, :32] *= 1e3
+        weights[3][0, :32] *= 1e-30
+        fake = fp4_grouped_fake_quant(tuple(weights))
+        exported = [fp4_quant(w) for w in weights]
+        packed = torch.stack([q.view(torch.uint8) for q, _ in exported])
+        scales = torch.stack([s.view(torch.uint8) for _, s in exported])
+        used = torch.arange(E, dtype=torch.int32, device=DEVICE)
+        for name, dequantized in (
+            ("dequant_mxfp4", dequant_mxfp4(packed, scales, torch.bfloat16)),
+            ("dequant_routed_mxfp4", dequant_routed_mxfp4(packed, scales, used)),
+        ):
+            differ = (fake.view(torch.int16) != dequantized.view(torch.int16)).sum().item()
+            print(f"[zero-mismatch-ops] mxfp4 [{rows}, {cols}] fake quant vs {name}: {differ} differ")
+            assert differ == 0
+
+
 def test_token_logprobs():
     torch.manual_seed(7)
     T, vocab, kept = 1000, 151936, 151669

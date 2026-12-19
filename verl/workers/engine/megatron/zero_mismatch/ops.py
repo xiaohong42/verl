@@ -343,9 +343,12 @@ def fused_moe_backward(
     w1: list[torch.Tensor] | tuple[torch.Tensor, ...],
     w2: list[torch.Tensor] | tuple[torch.Tensor, ...],
     need_weight_grads: bool = True,
+    stack=torch.stack,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Gradients of :func:`fused_moe_reference` for the upstream gradient ``grad``, in closed form: x, topk_weights,
     then the stacked w1 and w2 gradients (zero for an expert without tokens; None unless ``need_weight_grads``).
+    ``stack`` gives the stacked weights the forward ran on (see :func:`fused_moe`); the weight gradients are those of
+    the stacked weights, passed straight through to the per-expert ones.
 
     The routing weight scales each row before the down projection, so the gate/up projection is recomputed and the
     down projection is not. The activation and the sums over a token's experts run in float32 for 16-bit inputs; the
@@ -355,7 +358,7 @@ def fused_moe_backward(
     flat = topk_ids.reshape(-1).long()
     order = torch.argsort(flat, stable=True)
     groups = ExpertGroups(torch.bincount(flat, minlength=len(w1)), expert_matmul_backend(x))
-    w1s, w2s = torch.stack(list(w1)), torch.stack(list(w2))
+    w1s, w2s = stack(tuple(w1)), stack(tuple(w2))
     xs = x[order // top_k]
     h = groups.matmul(xs, w1s, transpose_w=True)
     row_weight = topk_weights.reshape(-1)[order].to(acc)
@@ -525,13 +528,13 @@ class _TopKSoftmax(torch.autograd.Function):
 
 class _FusedMoE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, topk_weights, topk_ids, *expert_weights):
+    def forward(ctx, x, topk_weights, topk_ids, stack, *expert_weights):
         num_experts = len(expert_weights) // 2
-        # the stacked copies only live for the kernel; the backward reads the per-expert weights
-        w1 = torch.stack(expert_weights[:num_experts])
-        w2 = torch.stack(expert_weights[num_experts:])
+        # the stacked weights only live for the kernel; the backward stacks the per-expert weights again
+        w1 = stack(expert_weights[:num_experts])
+        w2 = stack(expert_weights[num_experts:])
         out = _vllm_fused_experts(x, w1, w2, topk_weights, topk_ids)
-        ctx.num_experts = num_experts
+        ctx.num_experts, ctx.stack = num_experts, stack
         ctx.save_for_backward(x, topk_weights, topk_ids, *expert_weights)
         return out
 
@@ -541,14 +544,15 @@ class _FusedMoE(torch.autograd.Function):
         n = ctx.num_experts
         needs = ctx.needs_input_grad
         dx, dweights, dw1, dw2 = fused_moe_backward(
-            grad, x, topk_weights, topk_ids, expert_weights[:n], expert_weights[n:], any(needs[3:])
+            grad, x, topk_weights, topk_ids, expert_weights[:n], expert_weights[n:], any(needs[4:]), ctx.stack
         )
         expert_grads = (None,) * (2 * n) if dw1 is None else (*dw1.unbind(), *dw2.unbind())
         return (
             dx if needs[0] else None,
             dweights if needs[1] else None,
             None,
-            *(g if need else None for g, need in zip(expert_grads, needs[3:], strict=True)),
+            None,
+            *(g if need else None for g, need in zip(expert_grads, needs[4:], strict=True)),
         )
 
 
@@ -649,10 +653,13 @@ def fused_moe(
     topk_ids: torch.Tensor,
     w1: list[torch.Tensor],
     w2: list[torch.Tensor],
+    stack=torch.stack,
 ) -> torch.Tensor:
     """Routed experts (see :func:`fused_moe_reference`) with vLLM's Triton fused MoE. ``w1``, ``w2`` are the
-    per-expert weights; each gets its own gradient."""
-    return _FusedMoE.apply(x, topk_weights, topk_ids, *w1, *w2)
+    per-expert weights; each gets its own gradient. ``stack`` maps a projection's per-expert weights to the stacked
+    weights the experts run on: ``torch.stack``, or a fake quantization (quantize-dequantize) of them, whose gradient is
+    then passed straight through."""
+    return _FusedMoE.apply(x, topk_weights, topk_ids, stack, *w1, *w2)
 
 
 def token_logprobs(

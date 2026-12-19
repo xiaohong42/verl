@@ -23,14 +23,66 @@ Supported: tensor, pipeline, context and expert parallel size 1; the Transformer
 norm fused into ``linear_qkv``, grouped or sequential experts); the router of Qwen3-MoE (softmax top-k renormalized
 over the top k, no shared experts). MCore's micro-batch load-balancing loss is reproduced, from the BF16 router logits,
 so that training gets the same auxiliary gradient as with MCore's forward.
+
+Quantization-aware training of the routed experts' weights in MXFP4 with BF16 inputs (``qat.mode=mxfp4_w4a16``, the
+W4A16 rollout): the experts run on the weights fake-quantized as verl exports them to the rollout, whose MXFP4 experts
+under ``VLLM_BATCH_INVARIANT=1`` dequantize them and run the same BF16 kernel, so the log-probs stay bitwise equal.
 """
 
 import functools
+import sys
+import weakref
 
 import torch
 import torch.nn.functional as F
 
 from . import ops
+
+# verl's ModelOpt backend for MXFP4 weights (verl.workers.qat.modelopt), which quantizes as the rollout export does
+_MXFP4_QAT_BACKEND = "verl_mxfp4"
+_expert_stacks: "weakref.WeakKeyDictionary[torch.nn.Module, object]" = weakref.WeakKeyDictionary()
+
+
+def _quantizers(module) -> dict:
+    """ModelOpt's tensor quantizers (quantization-aware training) in ``module``, by name."""
+    # QAT imports ModelOpt to insert them, so without the import there are none
+    modelopt_nn = sys.modules.get("modelopt.torch.quantization.nn")
+    if modelopt_nn is None:
+        return {}
+    return {name: m for name, m in module.named_modules() if isinstance(m, modelopt_nn.TensorQuantizer)}
+
+
+def _quantizers_supported(model) -> bool:
+    """Whether every enabled quantizer fake-quantizes a routed expert's weight with verl's MXFP4 backend."""
+    return all(
+        ".mlp.experts." in name
+        and "weight_quantizer" in name
+        and getattr(q, "backend", None) == _MXFP4_QAT_BACKEND
+        and q.fake_quant
+        for name, q in _quantizers(model).items()
+        if q.is_enabled
+    )
+
+
+def expert_weight_stack(experts):
+    """How a layer's experts stack their weights for :func:`ops.fused_moe`: ``torch.stack``, or, when
+    quantization-aware training fake-quantizes them, verl's MXFP4 fake quantization
+    (:func:`verl.workers.qat.fp4.fp4_grouped_fake_quant`: the QAT backend's, and the rollout export's quantization)."""
+    stack = _expert_stacks.get(experts)
+    if stack is None:
+        enabled = [q.is_enabled for name, q in _quantizers(experts).items() if "weight_quantizer" in name]
+        if not any(enabled):
+            stack = torch.stack
+        elif all(enabled):
+            from verl.workers.qat.fp4 import fp4_grouped_fake_quant
+
+            stack = fp4_grouped_fake_quant
+        else:
+            raise NotImplementedError(
+                "zero mismatch forward needs all or none of a layer's expert weights fake-quantized"
+            )
+        _expert_stacks[experts] = stack
+    return stack
 
 
 def _unsupported(model) -> list[str]:
@@ -63,6 +115,8 @@ def _unsupported(model) -> list[str]:
         "separate embedding and output weights": not model.share_embeddings_and_output_weights,
         "per-micro-batch loss scaling (calculate_per_token_loss off)": not c.calculate_per_token_loss,
         "QK layernorm": c.qk_layernorm,
+        "quantization-aware training only of the routed experts' weights in MXFP4 with BF16 inputs "
+        "(qat.mode=mxfp4_w4a16)": _quantizers_supported(model),
     }
     return [name for name, ok in checks.items() if not ok]
 
@@ -162,7 +216,7 @@ def _decoder_layer(layer, h, residual, positions, cu_seqlens, seq_lens, cos_sin,
     if with_aux_loss:
         topk_weights = _attach_load_balancing_loss(mlp.router, router_logits, topk_weights, topk_ids)
     fc1, fc2 = expert_weights(mlp.experts, c.num_moe_experts)
-    return ops.fused_moe(x, topk_weights, topk_ids, fc1, fc2), residual
+    return ops.fused_moe(x, topk_weights, topk_ids, fc1, fc2, expert_weight_stack(mlp.experts)), residual
 
 
 def forward(
