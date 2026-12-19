@@ -240,7 +240,8 @@ def test_fused_moe():
     check_forward("fused_moe", out, ref)
     check_grad("fused_moe.x", x.grad, grads[0])
     check_grad("fused_moe.topk_weights", topk_weights.grad, grads[1])
-    assert w1[0].grad is None and w2[0].grad is None, "the empty expert got a gradient"
+    for w in (w1[0], w2[0]):
+        assert w.grad is None or not w.grad.any(), "the expert with no token got a gradient"
     assert grads[2] is None and grads[E + 2] is None
     check_grad("fused_moe.w1", torch.stack([w.grad for w in w1[1:]]), torch.stack(grads[3 : E + 2]))
     check_grad("fused_moe.w2", torch.stack([w.grad for w in w2[1:]]), torch.stack(grads[E + 3 :]))

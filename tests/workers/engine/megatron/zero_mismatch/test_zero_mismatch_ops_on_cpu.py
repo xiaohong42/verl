@@ -263,3 +263,27 @@ def test_install_replaces_fused_forward(monkeypatch):
     monkeypatch.setattr(models, "get_mcore_forward_fused_model_engine_fn", None, raising=False)
     zm_forward.install()
     assert models.get_mcore_forward_fused_model_engine_fn is zm_forward.get_forward_fn
+
+
+def test_fused_moe_reference_grouped_matches_loop(monkeypatch):
+    torch.manual_seed(3)
+    T, Hd, inter, E, K = 12, 16, 8, 6, 2
+    logits = torch.randn(T, E)
+    logits[:, 2] = float("-inf")
+    w, ids = _kernel_topk_softmax(logits, K)
+    x = torch.randn(T, Hd).bfloat16()
+    w1 = [(torch.randn(2 * inter, Hd) * 0.3).bfloat16() for _ in range(E)]
+    w2 = [(torch.randn(Hd, inter) * 0.3).bfloat16() for _ in range(E)]
+
+    def run(grouped):
+        monkeypatch.setattr(ops, "_grouped_mm_supported", lambda t: grouped)
+        leaves = [t.clone().requires_grad_() for t in (x, w, *w1, *w2)]
+        out = ops.fused_moe_reference(leaves[0], leaves[1], ids, leaves[2 : E + 2], leaves[E + 2 :])
+        out.float().pow(2).sum().backward()
+        return out, [t.grad if t.grad is not None else torch.zeros_like(t) for t in leaves]
+
+    out_loop, grads_loop = run(False)
+    out_grouped, grads_grouped = run(True)
+    torch.testing.assert_close(out_grouped, out_loop)
+    for a, b in zip(grads_grouped, grads_loop, strict=True):
+        torch.testing.assert_close(a, b)

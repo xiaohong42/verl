@@ -161,6 +161,15 @@ def rotary_embedding_reference(
 
 @functools.cache
 def _flash_attn_varlen_func():
+    """AITER's varlen flash attention on ROCm (its gfx950 kernels are the ones Megatron's fused attention runs, while
+    flash-attn's backward is many times slower there), else flash-attn's, else None."""
+    if torch.version.hip:
+        try:
+            from aiter import flash_attn_varlen_func
+
+            return flash_attn_varlen_func
+        except ImportError:
+            pass
     try:
         from flash_attn import flash_attn_varlen_func
     except ImportError:
@@ -172,11 +181,11 @@ def attention_reference(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, softmax_scale: float
 ) -> torch.Tensor:
     """Causal grouped-query attention of packed sequences: q [T, Hq, D], k and v [T, Hkv, D], ``cu_seqlens`` the
-    sequence offsets. 16-bit tensors on an accelerator go through flash-attn's varlen kernel when it is installed,
+    sequence offsets. 16-bit tensors on an accelerator go through a varlen flash attention kernel when one is installed,
     everything else through ``scaled_dot_product_attention`` one sequence at a time."""
     flash = _flash_attn_varlen_func() if q.device.type != "cpu" and q.dtype in (torch.float16, torch.bfloat16) else None
     if flash is not None:
-        return flash(
+        out = flash(
             q,
             k,
             v,
@@ -188,6 +197,7 @@ def attention_reference(
             softmax_scale=softmax_scale,
             causal=True,
         )
+        return out[0] if isinstance(out, tuple) else out
     groups = q.shape[1] // k.shape[1]
     offsets = cu_seqlens.tolist()
     out = []
@@ -205,6 +215,12 @@ def topk_softmax_reference(router_logits: torch.Tensor, topk_ids: torch.Tensor) 
     return torch.softmax(_upcast(router_logits).gather(1, topk_ids.long()), dim=-1)
 
 
+def _grouped_mm_supported(x: torch.Tensor) -> bool:
+    """``torch._grouped_mm`` runs all experts' matmuls of a projection in one call for BF16 on accelerators; float32
+    and float64 (the tests' references) and CPU take the per-expert loop."""
+    return hasattr(torch, "_grouped_mm") and x.device.type != "cpu" and x.dtype == torch.bfloat16
+
+
 def fused_moe_reference(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -215,25 +231,33 @@ def fused_moe_reference(
     """Routed experts: ``out[t] = sum_k topk_weights[t, k] * w2[e] @ silu_and_mul(w1[e] @ x[t])`` with
     ``e = topk_ids[t, k]``. ``w1[e]`` [2 I, H] holds the gate rows, then the up rows; ``w2[e]`` is [H, I]. The expert
     matmuls run in the input dtype (16-bit inputs accumulate in float32), the activation and the weighted sum in
-    float32. Experts that get no tokens are not touched, so autograd gives them no gradient."""
+    float32. An expert that gets no token has a zero gradient (grouped matmul) or none (per-expert loop)."""
     num_tokens, top_k = topk_ids.shape
     acc = _upcast(x).dtype
     flat = topk_ids.reshape(-1).long()
     order = torch.argsort(flat, stable=True)
     token = order // top_k
-    counts = torch.bincount(flat, minlength=len(w1)).tolist()
-    outputs = []
-    for e, xe in enumerate(x[token].split(counts)):
-        if xe.shape[0] == 0:
-            continue
-        gate, up = (xe @ w1[e].t()).chunk(2, dim=-1)
+    counts = torch.bincount(flat, minlength=len(w1))
+    xs = x[token]
+    if xs.shape[0] == 0:
+        return x.new_zeros(x.shape)
+    if _grouped_mm_supported(x):
+        # one grouped matmul per projection; experts with no token get zero gradients
+        offsets = torch.cumsum(counts, 0, dtype=torch.int32)
+        gate, up = torch._grouped_mm(xs, torch.stack(list(w1)).transpose(1, 2), offs=offsets).chunk(2, dim=-1)
         act = (F.silu(_upcast(gate)) * _upcast(up)).to(x.dtype)
-        outputs.append(act @ w2[e].t())
-    out = x.new_zeros(num_tokens, x.shape[1], dtype=acc)
-    if outputs:
-        weighted = _upcast(torch.cat(outputs)) * topk_weights.reshape(-1)[order].to(acc).unsqueeze(1)
-        out = out.index_add(0, token, weighted)
-    return out.to(x.dtype)
+        y = torch._grouped_mm(act, torch.stack(list(w2)).transpose(1, 2), offs=offsets)
+    else:
+        outputs = []
+        for e, xe in enumerate(xs.split(counts.tolist())):
+            if xe.shape[0] == 0:
+                continue
+            gate, up = (xe @ w1[e].t()).chunk(2, dim=-1)
+            act = (F.silu(_upcast(gate)) * _upcast(up)).to(x.dtype)
+            outputs.append(act @ w2[e].t())
+        y = torch.cat(outputs)
+    weighted = _upcast(y) * topk_weights.reshape(-1)[order].to(acc).unsqueeze(1)
+    return x.new_zeros(num_tokens, x.shape[1], dtype=acc).index_add(0, token, weighted).to(x.dtype)
 
 
 def token_logprobs_reference(
