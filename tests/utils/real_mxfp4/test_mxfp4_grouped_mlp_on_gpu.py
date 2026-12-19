@@ -148,6 +148,27 @@ def test_backward_against_fp32_reference(backward, tolerance):
     assert torch.equal(got[2][3], torch.zeros_like(got[2][3]))
 
 
+def test_mxfp4_backward_is_unchanged_by_row_bucketing(monkeypatch):
+    from verl.workers.engine.megatron.utils.real_mxfp4 import grouped_mlp
+
+    x, w13, w2, topk_w, _, order, lens, offs = _problem(1000)  # 2000 rows, padded to 2048 for the quantizer
+    x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
+    grad_out = torch.randn(x_perm.shape[0], HIDDEN, device="cuda").bfloat16()
+    bucketed = _grads("mxfp4", x_perm, probs, lens, offs, w13, w2, grad_out)
+    monkeypatch.setattr(grouped_mlp, "_bucketed_rows", lambda rows: rows)
+    exact = _grads("mxfp4", x_perm, probs, lens, offs, w13, w2, grad_out)
+    for a, b in zip(bucketed, exact, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_no_grad_forward_keeps_nothing_for_the_backward():
+    x, w13, w2, topk_w, _, order, lens, offs = _problem(64)
+    fc1 = [w.detach().requires_grad_() for w in w13.unbind(0)]
+    with torch.no_grad():
+        out = mxfp4_grouped_mlp(x[order // TOPK], topk_w.flatten()[order], lens, offs, fc1, list(w2.unbind(0)), "mxfp4")
+    assert out.grad_fn is None
+
+
 def test_no_tokens():
     _, w13, w2, *_ = _problem(4)
     lens = torch.zeros(NUM_EXPERTS, dtype=torch.long, device="cuda")

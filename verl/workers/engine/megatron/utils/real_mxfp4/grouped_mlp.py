@@ -107,10 +107,29 @@ def _dequantize(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _bucketed_rows(rows: int) -> int:
+    """``rows`` rounded up to one of eight steps per power of two (at least multiples of 256)."""
+    step = max(256, 1 << max(rows.bit_length() - 4, 0))
+    return -(-rows // step) * step
+
+
 def _quantize_with_token_hadamard(x, group_lens, group_offs):
-    """MXFP4 along the features and, after the 16-point Hadamard transform, along each group's (padded) tokens."""
+    """MXFP4 along the features and, after the 16-point Hadamard transform, along each group's (padded) tokens.
+
+    Returns the quantizer's outputs and the group lengths and offsets they were computed with.
+    """
+    # Primus-Turbo compiles this quantizer for every row count it sees. Zero rows appended to the last group
+    # bound the number of row counts and leave every result for the real rows unchanged: the quantizer pads each
+    # group's tokens with zeros itself, and zero rows add nothing to the weight gradient.
+    pad = _bucketed_rows(x.shape[0]) - x.shape[0]
+    if pad:
+        x = F.pad(x, (0, 0, 0, pad))
+        group_lens = group_lens.clone()
+        group_lens[-1] += pad
+        group_offs = group_offs.clone()
+        group_offs[-1] += pad
     pt = _primus_turbo()
-    return pt.quantization.grouped_quantize_fp4_with_trans(
+    quantized = pt.quantization.grouped_quantize_fp4_with_trans(
         x,
         pt.fp4,
         pt.mx,
@@ -120,6 +139,7 @@ def _quantize_with_token_hadamard(x, group_lens, group_offs):
         scaling_recipe=pt.recipe(),
         scaling_recipe_for_trans=pt.recipe(use_rht=True),
     )
+    return quantized, group_lens, group_offs
 
 
 class _Operands:
@@ -131,9 +151,8 @@ class _Operands:
         self.backward = backward
         if needs_backward and backward == "mxfp4":
             pt = _primus_turbo()
-            *_, self.x_col, self.x_col_scale, _, _, self.col_lens, self.col_offs = _quantize_with_token_hadamard(
-                x, group_lens, group_offs
-            )
+            quantized, _, _ = _quantize_with_token_hadamard(x, group_lens, group_offs)
+            *_, self.x_col, self.x_col_scale, _, _, self.col_lens, self.col_offs = quantized
             self.w_col, self.w_col_scale = pt.quantization.quantize_fp4(
                 weight, pt.fp4, pt.mx, block_size=32, axis=1, scaling_recipe=pt.recipe()
             )
@@ -171,10 +190,9 @@ class _Operands:
                 default_backend=pt.triton,
             )  # fmt: skip
             return grad_x, grad_w
-        g_row, g_row_scale, g_col, g_col_scale, _, g_row_offs, _, _ = _quantize_with_token_hadamard(
-            grad_out, group_lens, group_offs
-        )
-        grad_x = _gemm_bf16(g_row, g_row_scale, self.w_col, self.w_col_scale, group_lens, g_row_offs, group_offs, rows)
+        quantized, lens, offs = _quantize_with_token_hadamard(grad_out, group_lens, group_offs)
+        g_row, g_row_scale, g_col, g_col_scale, _, g_row_offs, _, _ = quantized
+        grad_x = _gemm_bf16(g_row, g_row_scale, self.w_col, self.w_col_scale, lens, g_row_offs, offs, rows)
         grad_w = pt.fp4_gemm.grouped_gemm_fp4_variable_k_impl(
             g_col,
             self.x_col,
@@ -204,7 +222,7 @@ def _swiglu_grad(h: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
 
 class _MXFP4GroupedMLP(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, probs, group_lens, group_offs, backward, num_fc1, *weights):
+    def forward(ctx, x, probs, group_lens, group_offs, backward, needs_backward, num_fc1, *weights):
         fc1_weight = torch.stack(weights[:num_fc1])
         fc2_weight = torch.stack(weights[num_fc1:])
         rows = x.shape[0]
@@ -216,7 +234,6 @@ class _MXFP4GroupedMLP(torch.autograd.Function):
             ctx.save_for_backward(probs)
             return x.new_zeros(0, fc2_weight.shape[1])
 
-        needs_backward = any(ctx.needs_input_grad)
         fc1 = _Operands(x, fc1_weight, group_lens, group_offs, backward, needs_backward)
         h = fc1.forward(group_offs)
         gate, up = h.chunk(2, dim=-1)
@@ -253,7 +270,7 @@ class _MXFP4GroupedMLP(torch.autograd.Function):
             grad_x, grad_fc1 = fc1.backward_grads(grad_h, group_lens, group_offs, rows)
             grads = [grad_fc1, grad_fc2]
         grad_weights = [g.to(ctx.weight_dtype) for grad in grads for g in grad.unbind(0)]
-        return (grad_x, grad_probs, None, None, None, None, *grad_weights)
+        return (grad_x, grad_probs, None, None, None, None, None, *grad_weights)
 
 
 def mxfp4_grouped_mlp(
@@ -275,7 +292,9 @@ def mxfp4_grouped_mlp(
     """
     if backward not in BACKWARD_MODES:
         raise ValueError(f"MXFP4 backward must be one of {BACKWARD_MODES}, got {backward!r}")
+    # The forward only keeps what the backward needs when there is one, e.g. not for log-probs under no_grad.
+    needs_backward = torch.is_grad_enabled() and any(t.requires_grad for t in (x, probs, *fc1_weights, *fc2_weights))
     return _MXFP4GroupedMLP.apply(
-        x.contiguous(), probs.contiguous(), group_lens, group_offs, backward, len(fc1_weights), *fc1_weights,
-        *fc2_weights,
+        x.contiguous(), probs.contiguous(), group_lens, group_offs, backward, needs_backward, len(fc1_weights),
+        *fc1_weights, *fc2_weights,
     )  # fmt: skip
