@@ -49,8 +49,10 @@ project_name=${PROJECT_NAME:-verl_grpo_dapo_zero_mismatch}
 experiment_name=${EXPERIMENT_NAME:-qwen3_30b_a3b_megatron_zero_mismatch_${ZERO_MISMATCH}}
 ########################### end user-adjustable ###########################
 
-# vLLM reads VLLM_BATCH_INVARIANT once, at import, in every process (rollout and trainer). On ROCm, padded expert
-# weights change the MoE kernel's reduction, so the rollout must not pad them; values already exported take precedence.
+# vLLM reads VLLM_BATCH_INVARIANT once, at import, in every process (rollout and trainer). On ROCm, vLLM pads the
+# experts' weights at load, a layout the direct weight reload of verl's sync does not restore, so the Triton MoE that
+# batch invariance selects would read misplaced weights after the first sync: keep the padding off. Values already
+# exported take precedence.
 export VLLM_BATCH_INVARIANT=1
 ROCM_ARGS=()
 if [ "$(python3 -c 'import torch; print(int(torch.version.hip is not None))')" = 1 ]; then
