@@ -167,7 +167,8 @@ def _flash_attn_varlen_func():
         try:
             from aiter import flash_attn_varlen_func
 
-            return flash_attn_varlen_func
+            # AITER keeps the log-sum-exp for its backward only when asked to return it
+            return functools.partial(flash_attn_varlen_func, return_lse=True)
         except ImportError:
             pass
     try:
