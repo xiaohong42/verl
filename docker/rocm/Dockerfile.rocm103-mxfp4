@@ -1,0 +1,299 @@
+# syntax=docker/dockerfile:1
+#
+# verl Megatron MXFP4 QAT (W4A8 / W4A16) + vLLM rollout on AMD Instinct MI350 / MI355 (gfx950): ROCm 10.3, built on
+# rocm/primus:v26.10.
+#
+# This is Dockerfile.rocm103 with the upstream changes the MXFP4 recipe (examples/mxfp4) needs on ROCm and that no
+# release contains yet. Open pull requests are fetched from the upstream repository at their head commits; nothing
+# else is patched:
+#   TileLang  main d6542fe6, built from source (replaces tilelang==0.1.15); it has tile-ai/tilelang#5298 (HIP FP4
+#             vector loads / stores) and tile-ai/tilelang#5299 (exact float constants in HIP code), merged after
+#             v0.1.16
+#   AITER     main 20732cb6ae + ROCm/aiter#9335, #9336 and #9334 merged in that order (MXFP4 MoE fixes, SiLU a16w4 on
+#             FlyDSL, supports_a16w4_moe), with FlyDSL 0.6.0 as AITER main pins it (replaces the base's amd-aiter /
+#             flydsl)
+#   vLLM      vllm-project/vllm#72541 at its head 0ee82a2db9 (v0.36.0rc0 + 63 commits, so it has #56523)
+#             (replaces v0.34.0)
+#   verl      the build context (main eb5e6920 + verl-project/verl#9068 + #9069 + the ROCm launch script
+#             examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh)
+# Section numbers below follow Dockerfile.rocm103; "MXFP4:" marks what differs from it.
+#
+# Build from the repository root (BuildKit is required):
+#   DOCKER_BUILDKIT=1 docker build -f docker/rocm/Dockerfile.rocm103-mxfp4 -t verl:rocm103-mxfp4 .
+#
+# Run (pick GPUs with --device=/dev/dri/renderD<N>, not HIP_VISIBLE_DEVICES: Ray sets that per worker):
+#   docker run -it --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --network=host \
+#       --shm-size=64g --security-opt seccomp=unconfined -v /path/to/models:/models verl:rocm103-mxfp4
+#
+# Useful build args:
+#   BASE_IMAGE  rocm/primus tag                         (default rocm/primus:v26.10)
+#   GPU_ARCH    vLLM / AITER kernel targets; "gfx942;gfx950" for MI300 + MI350, single arch halves the build
+#   MAX_JOBS    parallel compile jobs for the vLLM and TileLang builds (they run in parallel)
+
+ARG BASE_IMAGE=rocm/primus:v26.10
+
+# ---------------------------------------------------------------------------------------------------------
+# MXFP4: TileLang from source, in its own stage so that BuildKit builds it while vLLM compiles. verl's MXFP4 QAT
+# fake quant and MXFP4 weight export are TileLang kernels; on ROCm they need both HIP codegen fixes, which verl
+# checks for (verl-project/verl#9067). Both are on main (merge commits a7192ebc8c and 5192208347) but in no release
+# yet, so the build takes a main commit after them. The wheel links the image's HIP runtime: TileLang's HIP stubs do
+# not compile against the ROCm 10 SDK headers. The wheel also carries the .py files of the tvm and cutlass
+# submodules, so the manifest records the submodule commits too.
+# ---------------------------------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS build_tilelang
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG MAX_JOBS=96
+ARG TILELANG_REPO=https://github.com/tile-ai/tilelang.git
+ARG TILELANG_COMMIT=d6542fe6e5426d0f689565e8d5f1383368b5965f
+RUN git clone --filter=blob:none ${TILELANG_REPO} /workspace/tilelang \
+    && cd /workspace/tilelang \
+    && git checkout -q ${TILELANG_COMMIT} \
+    && git log --oneline -1 \
+    && git submodule update --init --recursive --depth 1 \
+    && USE_ROCM=1 USE_CUDA=0 CMAKE_ARGS="-DUSE_ROCM=ON -DUSE_CUDA=OFF -DTILELANG_USE_HIP_STUBS=OFF" \
+       CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS} pip wheel --no-cache-dir --no-deps -w /wheels . \
+    && cp requirements.txt /wheels/tilelang-requirements.txt \
+    && { git log --format='%H %s' -1; git submodule status --recursive; } > /wheels/tilelang-commits.txt \
+    && ls -la /wheels
+
+FROM ${BASE_IMAGE}
+
+ARG GPU_ARCH="gfx950"
+ARG MAX_JOBS=96
+
+WORKDIR /workspace
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# ---------------------------------------------------------------------------------------------------------
+# 0. Pin the base image's ROCm / PyTorch stack. Every later `pip install -c ${PIP_CONSTRAINT}` must keep
+#    these exact builds; a resolver conflict fails the build instead of silently pulling a CUDA wheel.
+# ---------------------------------------------------------------------------------------------------------
+ENV PIP_CONSTRAINT_FILE=/opt/verl-base-constraints.txt
+RUN python3 - <<'EOF'
+import importlib.metadata as md
+pinned = ["torch", "torchvision", "torchaudio", "triton", "transformer_engine", "apex",
+          "flash_attn", "amd-aiter", "flydsl", "causal_conv1d", "torchao"]
+lines = []
+for name in pinned:
+    try:
+        lines.append(f"{name}=={md.version(name)}")
+    except md.PackageNotFoundError:
+        pass
+open("/opt/verl-base-constraints.txt", "w").write("\n".join(lines) + "\n")
+print("\n".join(lines))
+EOF
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates libnuma-dev ccache vim \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------------------------------------
+# MXFP4: 0b. AITER main + three AITER PRs, with the FlyDSL version AITER main pins, in place of the base's amd-aiter
+#    0.1.29 / flydsl 0.3.4.1. vLLM's MXFP4 MoE runs on AITER's fused_moe: #9336 adds the a16w4 (BF16 activation)
+#    route for SiLU experts that the W4A16 rollout needs and the supports_a16w4_moe query vLLM asks; #9335 makes
+#    fp8-activation calls with separated gate/up raise on gfx950 instead of running interleave-only FlyDSL kernels;
+#    #9334 makes dynamic_mxfp4_quant honour scaling_mode and the other MXFP4 quant helpers reject modes they do not
+#    implement. The PRs branch off different main commits, so each head is merged whole (as GitHub merges a pull
+#    request) rather than cherry-picked from one base. They only conflict on the dispatch-snapshot test goldens
+#    (tests/moe_dispatch/golden), not used at run time; the later PR's copy is kept. The manifest starts with the
+#    merged tree's id, which identifies the sources independently of the merge commits' ids. Kernels are
+#    JIT-compiled at first use (PREBUILD_KERNELS=0); AITER_USE_SYSTEM_TRITON=1 keeps the base's triton. Transformer
+#    Engine keeps its own AITER sources (NVTE_AITER_SOURCE_DIR) and uses FlyDSL only with NVTE_GEMM_BACKEND=FLYDSL.
+#    The constraints file is then rewritten so that later installs keep these two versions.
+# ---------------------------------------------------------------------------------------------------------
+ARG AITER_REPO=https://github.com/ROCm/aiter.git
+ARG AITER_BASE=20732cb6ae0772cf3619d73458c77fc79b10b363
+#   heads of ROCm/aiter#9335, #9336 and #9334, merged in this order
+ARG AITER_PRS="027a76ac7484d3663590114b1a8fc542bdd636e5 52556786916cd14b530c72914fcd4eec4fc18af4 3b493b423967021b471389009f15dab859cfb9fb"
+ARG FLYDSL_VERSION=0.6.0
+RUN git clone --filter=blob:none ${AITER_REPO} /workspace/aiter \
+    && cd /workspace/aiter \
+    && git checkout -q ${AITER_BASE} \
+    && git fetch -q --filter=blob:none origin ${AITER_PRS} \
+    && git config merge.picked.driver 'cp -f %B %A' \
+    && mkdir -p .git/info \
+    && echo 'tests/moe_dispatch/golden/*.jsonl.gz merge=picked' >> .git/info/attributes \
+    && for pr in ${AITER_PRS}; do \
+           git -c user.name=verl-build -c user.email=verl-build@localhost merge --no-ff -m "Merge ${pr}" "${pr}" \
+               || exit 1; \
+       done \
+    && git log --oneline "${AITER_BASE}~1..HEAD" \
+    && mkdir -p /workspace/.manifest \
+    && { echo "tree $(git rev-parse 'HEAD^{tree}')"; git log --format='%H %s' "${AITER_BASE}~1..HEAD"; } \
+        > /workspace/.manifest/aiter-commits.txt \
+    && git submodule update --init --depth 1 3rdparty/composable_kernel \
+    && pip uninstall -y amd-aiter \
+    && pip install --no-cache-dir --no-deps "flydsl==${FLYDSL_VERSION}" \
+    && GPU_ARCHS="${GPU_ARCH}" PREBUILD_KERNELS=0 AITER_USE_SYSTEM_TRITON=1 \
+       pip install --no-cache-dir --no-deps --no-build-isolation . \
+    && cd /workspace && rm -rf /workspace/aiter
+
+RUN python3 - <<'EOF'
+import importlib.metadata as md
+path = "/opt/verl-base-constraints.txt"
+keep = [l for l in open(path).read().splitlines() if l and l.split("==")[0] not in ("amd-aiter", "flydsl")]
+lines = keep + [f"amd-aiter=={md.version('amd-aiter')}", f"flydsl=={md.version('flydsl')}"]
+open(path, "w").write("\n".join(lines) + "\n")
+print("\n".join(lines))
+EOF
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. vLLM from source. vLLM ships a Rust frontend, so a Rust toolchain (the channel pinned by the tag's
+#    rust-toolchain.toml) is needed at build time. tools/use_existing_torch.py drops vLLM's own torch pins
+#    so the build links against the base image's torch.
+# MXFP4: the commit is the head of vllm-project/vllm#72541 (v0.36.0rc0 + 63 commits; main merged in on 12-15), which
+#    accepts quantization_config.moe.activation: null and picks the AITER MXFP4 MoE backend by the requested
+#    activation precision, so MXFP4 SiLU experts run with BF16 activations on AITER's a16w4 kernels when asked to
+#    (W4A16). It has #56523 (the compressed-tensors MXFP4 MoE oracle, merged for v0.36.0rc0), which the W4A8
+#    rollout uses. The clone keeps the tags (blobs are fetched on demand) so that setuptools-scm gives vLLM a real
+#    version (0.36.0rc1.dev...), which verl compares against. On ROCm the custom ops are in _C_stable_libtorch,
+#    _moe_C_stable_libtorch and _rocm_C; _C only holds Octave KV cache kernels and is not built for gfx950.
+# ---------------------------------------------------------------------------------------------------------
+ENV CARGO_HOME=/root/.cargo \
+    RUSTUP_HOME=/root/.rustup \
+    PATH=/root/.cargo/bin:${PATH}
+
+ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
+ARG VLLM_COMMIT=0ee82a2db97fe8dfd4cdf0c2d087757f8d7d94d9
+RUN git clone --filter=blob:none --no-checkout ${VLLM_REPO} /workspace/vllm \
+    && cd /workspace/vllm \
+    && git fetch -q --filter=blob:none origin ${VLLM_COMMIT} \
+    && git checkout -q ${VLLM_COMMIT} \
+    && git describe --tags \
+    && TOOLCHAIN="$(grep '^channel' rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')" \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none \
+    && rustup toolchain install "${TOOLCHAIN}" --profile minimal \
+    && rustup default "${TOOLCHAIN}" \
+    && python3 tools/use_existing_torch.py \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} -r requirements/build/rust.txt \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} -r requirements/rocm.txt
+
+RUN cd /workspace/vllm \
+    && export VLLM_TARGET_DEVICE=rocm PYTORCH_ROCM_ARCH="${GPU_ARCH}" MAX_JOBS="${MAX_JOBS}" \
+              CARGO_BUILD_JOBS=16 \
+    && pip install --no-cache-dir --no-build-isolation --no-deps -v -e . 2>&1 | tail -n 200 \
+    && python3 -c "import vllm, vllm._C_stable_libtorch, vllm._moe_C_stable_libtorch, vllm._rocm_C; \
+print('vllm', vllm.__version__)"
+
+# ---------------------------------------------------------------------------------------------------------
+# 1b. vLLM fixes for ROCm from docker/rocm/patches/, applied to the source tree of the editable install above (they
+#     touch only Python files, so vLLM is not rebuilt). Each patch file starts with a description.
+#   vllm-0.34-rocm-mxfp8-block32-scales-switch.patch  VLLM_ROCM_MXFP8_BLOCK32_SCALES switch (vLLM's default 1;
+#       this image sets 0, section 4). verl starts vLLM on dummy weights, whose equal scales would otherwise be
+#       compacted to 32x32 blocks, and the MXFP8 refit of the real per-row (1x32) scales would not match.
+# MXFP4: the other two patches Dockerfile.rocm103 applies to v0.34.0 do not apply to this vLLM and are left out:
+#   vllm-0.34-rocm-cumem-pinned-backup.patch   worked around hipMemUnmap failing at sleep with HIP graphs captured;
+#       this vLLM has the upstream fix for that failure (vllm-project/vllm#68090, a guard granule after each
+#       sleep-mode cuMem reservation).
+#   vllm-0.34-rocm-mxfp8-linear-opaque-op.patch  MXFP8 linear only (the MXFP8 recipe); not used by the MXFP4 recipe.
+# ---------------------------------------------------------------------------------------------------------
+COPY docker/rocm/patches/vllm-0.34-rocm-mxfp8-block32-scales-switch.patch /tmp/vllm-patches/
+RUN cd /workspace/vllm \
+    && git apply -v /tmp/vllm-patches/vllm-0.34-rocm-mxfp8-block32-scales-switch.patch \
+    && rm -rf /tmp/vllm-patches
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. Megatron stack, at the versions verl's pyproject.toml pairs together:
+#      megatron-core core_v0.19.2  <->  megatron-bridge v0.6.2
+#    Both are installed deps-free (as verl does) so they cannot drag in CUDA torch / TE wheels.
+#    ModelOpt provides the fake quantizers verl's Megatron QAT installs (verl/workers/qat/modelopt.py); the base
+#    ships 0.48.0, verl locks 0.47.0.
+# ---------------------------------------------------------------------------------------------------------
+ARG MEGATRON_CORE_REF=core_v0.19.2
+ARG MEGATRON_BRIDGE_REF=v0.6.2
+ARG MODELOPT_VERSION=0.47.0
+RUN pip install --no-cache-dir --no-deps --no-build-isolation \
+        "megatron-core @ git+https://github.com/NVIDIA/Megatron-LM.git@${MEGATRON_CORE_REF}" \
+    && pip install --no-cache-dir --no-deps --no-build-isolation --ignore-requires-python \
+        "megatron-bridge @ git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@${MEGATRON_BRIDGE_REF}" \
+    && pip install --no-cache-dir --no-deps "nvidia-modelopt==${MODELOPT_VERSION}" \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} "pulp<4.0" torchprofile
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. verl from the build context, then the versions verl's pyproject.toml / uv.lock pin for transformers,
+#    tokenizers and the Megatron extras.
+# MXFP4: TileLang is the wheel built above instead of tilelang==0.1.15 (vLLM's ROCm requirements install 0.1.15
+#    first); it is added to the constraints file like the base's stack.
+# ---------------------------------------------------------------------------------------------------------
+ARG TRANSFORMERS_VERSION=5.18.0
+ARG TOKENIZERS_VERSION=0.23.3
+COPY --from=build_tilelang /wheels /tmp/tilelang-wheels
+COPY . /workspace/verl
+RUN cd /workspace/verl \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} -e . \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} \
+        "transformers==${TRANSFORMERS_VERSION}" \
+        "tokenizers==${TOKENIZERS_VERSION}" \
+        "megatron-energon==7.4.1" \
+        "flash-linear-attention==0.5.2" \
+        mathruler qwen_vl_utils math-verify pylatexenc cachetools einops nvtx \
+    && pip install --no-cache-dir --no-deps "tensordict==0.10.0" \
+    # main_ppo imports transfer_queue; setup.py does not list it. Deps-free as in pyproject.toml (pyzmq and
+    # msgspec, all it imports, are already installed).
+    && pip install --no-cache-dir --no-deps "TransferQueue==0.1.12" \
+    && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} -r /tmp/tilelang-wheels/tilelang-requirements.txt \
+    && pip install --no-cache-dir --no-deps --force-reinstall /tmp/tilelang-wheels/tilelang-*.whl \
+    && cp /tmp/tilelang-wheels/tilelang-commits.txt /workspace/.manifest/ \
+    && echo "tilelang==$(python3 -c 'import importlib.metadata as md; print(md.version("tilelang"))')" \
+        >> ${PIP_CONSTRAINT_FILE} \
+    && rm -rf /tmp/tilelang-wheels \
+    && python3 -c "import huggingface_hub, tokenizers, transformers; \
+print('transformers', transformers.__version__, 'tokenizers', tokenizers.__version__, \
+'huggingface_hub', huggingface_hub.__version__)"
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. Runtime defaults for gfx950.
+#   HSA_ENABLE_IPC_MODE_LEGACY=1        CUDA-IPC style weight hand-off between the trainer and colocated vLLM
+#   VLLM_ROCM_MXFP8_BLOCK32_SCALES=0    vLLM keeps per-row MXFP8 weight scales (section 1b), so verl's MXFP8
+#                                       refit works after vLLM starts on dummy weights
+#   CU_NUM=0                            MXFP4: AITER detects the CU count. The base sets CU_NUM=304, which no
+#                                       MI350 / MI355 has (256 CUs), so none of AITER's tuned MoE / GEMM configs
+#                                       (keyed by CU count) would match and every call would take the heuristics
+# The base image exports NVTE_FLASH_ATTN=0 / NVTE_FUSED_ATTN=1; Megatron asserts these agree with
+# attention_backend, so run Megatron with
+#   actor_rollout_ref.actor.megatron.override_transformer_config.attention_backend=fused
+# instead of verl's default "flash" (the reference model inherits the actor's override_transformer_config
+# unless it sets its own).
+# ---------------------------------------------------------------------------------------------------------
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1 \
+    VLLM_ROCM_MXFP8_BLOCK32_SCALES=0 \
+    CU_NUM=0 \
+    NCCL_DEBUG=WARN \
+    ROCPROFILER_LOG_LEVEL=fatal
+
+# Ray counts AMD GPUs through the amdsmi Python module; the base ships it inside the ROCm SDK wheel but
+# not on sys.path, so without this link Ray reports 0 GPUs (same fix as docker/rocm/Dockerfile.rocm).
+RUN SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
+    && ln -sfn "${SP}/_rocm_sdk_core/share/amd_smi/amdsmi" "${SP}/amdsmi" \
+    && python3 -c "from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager; import amdsmi"
+
+# The ROCm SDK wheels ship the runtime libraries twice: _rocm_sdk_core/lib (what torch loads) and
+# _rocm_sdk_devel/lib (byte-identical, separate files), and the base's LD_LIBRARY_PATH lists devel first.
+# A process can then hold one copy while something checks for the other, and two checks refuse that:
+#   rocprofiler-register  child of a process that exported ROCPROFILER_REGISTER_LIBRARY (core) aborts with
+#                         "already set ... not overriding" (vLLM's model-inspection subprocess)
+#   Triton AMD driver     "TheRock provides <core>/libamdhip64.so.7, but a different HIP runtime
+#                         <devel>/libamdhip64.so.7 is already loaded" (vLLM workers' first Triton kernel)
+# Replace every devel library that is byte-identical to a core one with a symlink to it.
+RUN SDK="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
+    && CORE_LIB="${SDK}/_rocm_sdk_core/lib" DEVEL_LIB="${SDK}/_rocm_sdk_devel/lib" \
+    && declare -A core_by_sum \
+    && while read -r sum path; do core_by_sum[$sum]="${path}"; done \
+           < <(find "${CORE_LIB}" -maxdepth 1 -type f -name '*.so*' -exec md5sum {} +) \
+    && n=0 \
+    && while read -r sum path; do \
+           if [ -n "${core_by_sum[$sum]:-}" ]; then ln -sf "${core_by_sum[$sum]}" "${path}"; n=$((n + 1)); fi; \
+       done < <(find "${DEVEL_LIB}" -maxdepth 1 -type f -name '*.so*' -exec md5sum {} +) \
+    && echo "linked ${n} devel libraries to their core copies" \
+    && test "$(readlink -f "${DEVEL_LIB}/libamdhip64.so.7")" = "$(readlink -f "${CORE_LIB}/libamdhip64.so.7")" \
+    && ROCPROFILER_REGISTER_LIBRARY="${CORE_LIB}/librocprofiler-sdk.so.1" python3 -c "import vllm"
+
+RUN mkdir -p /workspace/.manifest \
+    && pip list > /workspace/.manifest/verl-pip-list.txt \
+    && cp ${PIP_CONSTRAINT_FILE} /workspace/.manifest/ \
+    && git -C /workspace/vllm log --format='%H %s' -3 > /workspace/.manifest/vllm-commits.txt \
+    && (git -C /workspace/verl log --format='%H %s' -8 > /workspace/.manifest/verl-commits.txt || true) \
+    && rm -rf /root/.cache /root/.cargo/registry
+
+WORKDIR /workspace/verl
+CMD ["/usr/bin/bash"]
