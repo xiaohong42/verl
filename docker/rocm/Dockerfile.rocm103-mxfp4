@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 #
-# verl Megatron MXFP4 QAT (W4A8 / W4A16) + vLLM rollout on AMD Instinct MI350 / MI355 (gfx950): ROCm 10.3, built on
-# rocm/primus:v26.10.
+# verl Megatron MXFP4 QAT (W4A8 / W4A16) and real MXFP4 (W4A4) training + vLLM rollout on AMD Instinct MI350 / MI355
+# (gfx950): ROCm 10.3, built on rocm/primus:v26.10.
 #
-# This is Dockerfile.rocm103 with the upstream changes the MXFP4 recipe (examples/mxfp4) needs on ROCm and that no
-# release contains yet. Open pull requests are fetched from the upstream repository at their head commits; nothing
-# else is patched:
+# This is Dockerfile.rocm103 with the upstream changes the MXFP4 recipes (examples/mxfp4, examples/real_mxfp4) need on
+# ROCm and that no release contains yet. Open pull requests are fetched from the upstream repository at their head
+# commits, except Primus-Turbo's, which come from a git bundle (section 2b); nothing else is patched:
 #   TileLang  main d6542fe6, built from source (replaces tilelang==0.1.15); it has tile-ai/tilelang#5298 (HIP FP4
 #             vector loads / stores) and tile-ai/tilelang#5299 (exact float constants in HIP code), merged after
 #             v0.1.16
@@ -14,12 +14,17 @@
 #             flydsl)
 #   vLLM      vllm-project/vllm#72541 at its head 0ee82a2db9 (v0.36.0rc0 + 63 commits, so it has #56523)
 #             (replaces v0.34.0)
+#   Primus-Turbo  main faf261724e + six Primus-Turbo pull requests not on a public remote yet (FlyDSL 0.6.0 support,
+#             grouped_gemm_fp4 FP32 output and pre-quantized operands, the grouped MXFP4 quant compiling once for
+#             every token count, public grouped_gemm_variable_k and GLU-with-probs backward), built from source for
+#             the real-MXFP4 routed experts (replaces the base's 9ad9d38d build)
 #   verl      the build context (main eb5e6920 + verl-project/verl#9068 + #9069 + the ROCm launch script
-#             examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh)
+#             examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh + the real MXFP4 training, examples/real_mxfp4)
 # Section numbers below follow Dockerfile.rocm103; "MXFP4:" marks what differs from it.
 #
-# Build from the repository root (BuildKit is required):
-#   DOCKER_BUILDKIT=1 docker build -f docker/rocm/Dockerfile.rocm103-mxfp4 -t verl:rocm103-mxfp4 .
+# Build from the repository root (BuildKit is required), with the Primus-Turbo bundle as a second build context:
+#   DOCKER_BUILDKIT=1 docker build -f docker/rocm/Dockerfile.rocm103-mxfp4 \
+#       --build-context primus_turbo_prs=<directory holding primus-turbo-prs.bundle> -t verl:rocm103-mxfp4 .
 #
 # Run (pick GPUs with --device=/dev/dri/renderD<N>, not HIP_VISIBLE_DEVICES: Ray sets that per worker):
 #   docker run -it --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --network=host \
@@ -28,7 +33,7 @@
 # Useful build args:
 #   BASE_IMAGE  rocm/primus tag                         (default rocm/primus:v26.10)
 #   GPU_ARCH    vLLM / AITER kernel targets; "gfx942;gfx950" for MI300 + MI350, single arch halves the build
-#   MAX_JOBS    parallel compile jobs for the vLLM and TileLang builds (they run in parallel)
+#   MAX_JOBS    parallel compile jobs for the vLLM and TileLang builds (they run in parallel) and Primus-Turbo's
 
 ARG BASE_IMAGE=rocm/primus:v26.10
 
@@ -55,6 +60,10 @@ RUN git clone --filter=blob:none ${TILELANG_REPO} /workspace/tilelang \
     && cp requirements.txt /wheels/tilelang-requirements.txt \
     && { git log --format='%H %s' -1; git submodule status --recursive; } > /wheels/tilelang-commits.txt \
     && ls -la /wheels
+
+# MXFP4: the commits of the Primus-Turbo pull requests for section 2b, as primus-turbo-prs.bundle. Empty here: the build
+# passes --build-context primus_turbo_prs=<directory holding the bundle>, which replaces this stage.
+FROM scratch AS primus_turbo_prs
 
 FROM ${BASE_IMAGE}
 
@@ -208,6 +217,67 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation \
         "megatron-bridge @ git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@${MEGATRON_BRIDGE_REF}" \
     && pip install --no-cache-dir --no-deps "nvidia-modelopt==${MODELOPT_VERSION}" \
     && pip install --no-cache-dir -c ${PIP_CONSTRAINT_FILE} "pulp<4.0" torchprofile
+
+# ---------------------------------------------------------------------------------------------------------
+# MXFP4: 2b. Primus-Turbo from source, in place of the base's 9ad9d38d build: main faf261724e with six pull requests
+#    cherry-picked in this order:
+#      PR-0  run under FlyDSL 0.6.0, the version AITER main pins (five attention modules import a module it removed)
+#      PR-1  grouped_gemm_fp4: float32 output
+#      PR-2  grouped_gemm_fp4: take operands quantized elsewhere (1x32 weight scales); no backward-only quantization
+#            without a gradient
+#      PR-3  the grouped MXFP4 quant compiles once for every token count
+#      PR-4  public grouped_gemm_variable_k
+#      PR-5  public swiglu_with_probs_backward / geglu_with_probs_backward
+#    Only the real-MXFP4 routed experts (examples/real_mxfp4, fp4_recipe=mxfp4) use it, through its public ops: the
+#    forward GEMMs are grouped_gemm_fp4 with FP32 output; the backward is grouped_gemm_fp4's own MXFP4 backward
+#    (fp4_backward=mxfp4) or grouped_gemm and grouped_gemm_variable_k on the dequantized operands (dequantized).
+#    The pull requests are on no public remote yet, so their commits come from a git bundle (prerequisite
+#    PRIMUS_TURBO_BASE) in the build context primus_turbo_prs. The cherry-picks are committed with a fixed committer
+#    and date, so the commit ids, and primus_turbo.__git_commit__ with them, are the same in every build; the tree
+#    must be PRIMUS_TURBO_TREE, and the manifest starts with it. Built for GPU_ARCH with Primus-Turbo's default
+#    optional backends (CK on, as its CI builds), without ccache (its cache would stay in this layer), and installed
+#    deps-free so that pip cannot move torch, triton or AITER's FlyDSL. The primus_turbo/, csrc/ and 3rdparty/
+#    sources are removed after the install; .git and tests/ stay, and with no primus_turbo/ beside them the tests run
+#    against the installed package. The check imports the top-level package only: primus_turbo.pytorch needs a GPU.
+# ---------------------------------------------------------------------------------------------------------
+ARG PRIMUS_TURBO_REPO=https://github.com/AMD-AGI/Primus-Turbo.git
+ARG PRIMUS_TURBO_BASE=faf261724eb28861b372724c3b7515be4507475f
+#   PR-0 .. PR-5, one commit each (PR-2's branch also holds PR-1's commit, which is picked once)
+ARG PRIMUS_TURBO_PRS="49d76ca4c89eb3ded8c9f47df16633612262d025 9aac1ddc53591ccf69aa9394d154b824ed6d1e2d ad4f31091e8450f9db875b5d73b7e052b0075836 e734283341db76b37ff41175f220a81e2b2a7235 5c8b0a3303c3098cc1db329219abf762054fae14 5c1231d2eba8481e69f83a550986e8608a89280f"
+ARG PRIMUS_TURBO_COMMITTER_NAME=xiaohong42
+ARG PRIMUS_TURBO_COMMITTER_EMAIL=940683523@qq.com
+ARG PRIMUS_TURBO_COMMITTER_DATE=2026-12-22T21:17:14+00:00
+ARG PRIMUS_TURBO_TREE=813f27500bfaf1428c8fd6d67f88cdde01755ab7
+RUN --mount=type=bind,from=primus_turbo_prs,target=/tmp/primus-turbo-prs \
+    BUNDLE=/tmp/primus-turbo-prs/primus-turbo-prs.bundle \
+    && { [ -f "${BUNDLE}" ] || { echo "no ${BUNDLE}: build with --build-context primus_turbo_prs=<dir>"; exit 1; }; } \
+    && pip uninstall -y primus-turbo \
+    && rm -rf /workspace/Primus-Turbo \
+    && git clone --filter=blob:none ${PRIMUS_TURBO_REPO} /workspace/Primus-Turbo \
+    && cd /workspace/Primus-Turbo \
+    && git checkout -q ${PRIMUS_TURBO_BASE} \
+    && git bundle verify "${BUNDLE}" \
+    && git fetch -q "${BUNDLE}" 'refs/heads/*:refs/remotes/prs/*' \
+    && GIT_COMMITTER_NAME="${PRIMUS_TURBO_COMMITTER_NAME}" GIT_COMMITTER_EMAIL="${PRIMUS_TURBO_COMMITTER_EMAIL}" \
+       GIT_COMMITTER_DATE="${PRIMUS_TURBO_COMMITTER_DATE}" git cherry-pick ${PRIMUS_TURBO_PRS} \
+    && git log --oneline "${PRIMUS_TURBO_BASE}~1..HEAD" \
+    && { [ "$(git rev-parse 'HEAD^{tree}')" = "${PRIMUS_TURBO_TREE}" ] \
+         || { echo "Primus-Turbo tree is $(git rev-parse 'HEAD^{tree}'), not ${PRIMUS_TURBO_TREE}"; exit 1; }; } \
+    && git submodule update --init --recursive --depth 1 \
+    && mkdir -p /workspace/.manifest \
+    && { echo "tree $(git rev-parse 'HEAD^{tree}')"; git log --format='%H %s' "${PRIMUS_TURBO_BASE}~1..HEAD"; \
+         git submodule status --recursive; } > /workspace/.manifest/primus-turbo-commits.txt \
+    && CCACHE_DISABLE=1 GPU_ARCHS="${GPU_ARCH}" MAX_JOBS="${MAX_JOBS}" \
+       pip install --no-cache-dir --no-deps --no-build-isolation -v . 2>&1 | tail -n 100 \
+    && rm -rf primus_turbo csrc 3rdparty build ./*.egg-info .git/modules \
+    && cd /workspace \
+    && PRIMUS_TURBO_HEAD="$(git -C /workspace/Primus-Turbo rev-parse HEAD)" python3 -c "import glob, os, flydsl, primus_turbo; \
+d = os.path.dirname(primus_turbo.__file__); \
+assert glob.glob(d + '/pytorch/_C*.so') and glob.glob(d + '/lib/libprimus_turbo_kernels.so'), 'extensions missing'; \
+assert primus_turbo.__git_commit__ == os.environ['PRIMUS_TURBO_HEAD'], primus_turbo.__git_commit__; \
+print('primus_turbo', primus_turbo.__version__, primus_turbo.__git_commit__, 'flydsl', flydsl.__version__)" \
+    && echo "primus-turbo==$(python3 -c 'import importlib.metadata as md; print(md.version("primus-turbo"))')" \
+        >> ${PIP_CONSTRAINT_FILE}
 
 # ---------------------------------------------------------------------------------------------------------
 # 3. verl from the build context, then the versions verl's pyproject.toml / uv.lock pin for transformers,
