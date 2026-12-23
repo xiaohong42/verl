@@ -126,6 +126,7 @@ verl is fast with:
    advance/deepseek_v4_integration
    advance/rl_kernel_zero_mismatch
    advance/megatron_lite_backend
+   advance/megatron_lite_zero_mismatch
 
 .. toctree::
    :maxdepth: 1

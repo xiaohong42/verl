@@ -1,7 +1,7 @@
 Experimental Megatron Agent Compose preview
 ===========================================
 
-Last updated: 07/28/2026.
+Last updated: 12/23/2026.
 
 Current naming note
 -------------------
@@ -60,6 +60,15 @@ Megatron-Core behavior rather than trade correctness for flexibility. In
 deterministic runs, the ``mlite`` path has been validated against the
 Megatron-Core distributed optimizer path with bitwise-aligned loss and gradient
 norms, and its step time / throughput are also aligned with the Core path.
+
+Zero-mismatch RL
+----------------
+
+A vLLM-aligned implementation of ``qwen3_moe`` (``impl=vllm``) computes the
+actor's log-probs with the kernels of a batch-invariant vLLM rollout, so they
+are bit-identical to the rollout's. See :doc:`megatron_lite_zero_mismatch` and
+``examples/grpo_trainer/run_qwen3_30b_a3b_zero_mismatch_megatron_lite.sh``,
+which pins the Megatron-LM commit that has it.
 
 Further reading
 ---------------
