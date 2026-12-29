@@ -8,16 +8,15 @@
 # native implementation, as the baseline. Data parallel only: the actor at tensor / pipeline / expert / context
 # parallel size 1, the rollout at tensor parallel size 1. See docs/advance/megatron_lite_zero_mismatch.md.
 #
-# Megatron Lite and its verl engine backend (verl_mlite) come from the Megatron-LM checkout at MEGATRON_ROOT, which
-# must be at MEGATRON_COMMIT below (ALLOW_UNPINNED_MEGATRON=1 runs another commit with a warning).
+# Megatron Lite and its verl engine backend (verl_mlite) come from the Megatron-LM checkout at MEGATRON_ROOT:
+# NVIDIA/Megatron-LM dev with the commits docs/advance/megatron_lite_zero_mismatch.md lists. MEGATRON_ROOT, MODEL_PATH
+# and TRAIN_FILE are all there is to set.
 #
-# SCALE=production (default): 64 prompts x 8 responses of up to 8192 tokens per step, 4 steps, 8 GPUs (or
-# NGPUS_PER_NODE=4). SCALE=smoke: 16 prompts x 4 responses of up to 4096 tokens, 3 steps, 2 GPUs. Both take one PPO
-# mini-batch per step, so the update's forward is compared with the old log-probs too.
+# SCALE=production (default): 64 prompts x 8 responses of up to 8192 tokens per step, 4 steps, 4 GPUs. SCALE=smoke:
+# 16 prompts x 4 responses of up to 4096 tokens, 3 steps, 2 GPUs. Both take one PPO mini-batch per step, so the
+# update's forward is compared with the old log-probs too.
 
 set -xeuo pipefail
-
-MEGATRON_COMMIT=32ca16450e6aaae06982a88312e6f06e7438feb0
 
 ########################### user-adjustable ###########################
 # vllm: Megatron Lite's vLLM-aligned implementation; lite: its native implementation (baseline)
@@ -35,7 +34,7 @@ NNODES=${NNODES:-1}
 
 case "${SCALE}" in
     production)
-        NGPUS_PER_NODE=${NGPUS_PER_NODE:-8}
+        NGPUS_PER_NODE=${NGPUS_PER_NODE:-4}
         train_batch_size=${TRAIN_BATCH_SIZE:-64}
         rollout_n=${ROLLOUT_N:-8}
         max_response_length=${MAX_RESPONSE_LENGTH:-8192}
@@ -74,14 +73,15 @@ project_name=${PROJECT_NAME:-verl_grpo_dapo_zero_mismatch}
 experiment_name=${EXPERIMENT_NAME:-qwen3_30b_a3b_megatron_lite_${ENGINE_IMPL}_${OPTIMIZER}}
 ########################### end user-adjustable ###########################
 
-head=$(git -C "${MEGATRON_ROOT}" rev-parse HEAD)
-if [ "${head}" != "${MEGATRON_COMMIT}" ]; then
-    if [ "${ALLOW_UNPINNED_MEGATRON:-0}" != 1 ]; then
-        echo "MEGATRON_ROOT is at ${head}, expected ${MEGATRON_COMMIT}; set ALLOW_UNPINNED_MEGATRON=1 to run it anyway" >&2
+for file in "megatron/lite/model/qwen3_moe/${ENGINE_IMPL}/protocol.py" examples/verl/verl_mlite/engine/mlite_engine.py; do
+    if [ ! -f "${MEGATRON_ROOT}/experimental/lite/${file}" ]; then
+        echo "${MEGATRON_ROOT}/experimental/lite/${file} not found: MEGATRON_ROOT must be a Megatron-LM checkout with" \
+            "the commits docs/advance/megatron_lite_zero_mismatch.md lists" >&2
         exit 1
     fi
-    echo "warning: MEGATRON_ROOT is at ${head}, not the validated ${MEGATRON_COMMIT}" >&2
-fi
+done
+# for the record; safe.directory: the checkout may belong to another user than a container's root
+echo "Megatron-LM: $(git -c safe.directory='*' -C "${MEGATRON_ROOT}" log -1 --format='%H %s' 2>/dev/null || echo unknown)"
 export PYTHONPATH="${MEGATRON_ROOT}/experimental/lite/examples/verl:${MEGATRON_ROOT}/experimental/lite:${MEGATRON_ROOT}:${PYTHONPATH:-}"
 # verl_mlite's sitecustomize otherwise patches verl, vLLM and Transformers in every process; this recipe uses none of
 # those patches.

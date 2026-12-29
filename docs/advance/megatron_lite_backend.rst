@@ -1,7 +1,7 @@
 Experimental Megatron Agent Compose preview
 ===========================================
 
-Last updated: 12/23/2026.
+Last updated: 12/29/2026.
 
 Current naming note
 -------------------
@@ -67,8 +67,7 @@ Zero-mismatch RL
 A vLLM-aligned implementation of ``qwen3_moe`` (``impl=vllm``) computes the
 actor's log-probs with the kernels of a batch-invariant vLLM rollout, so they
 are bit-identical to the rollout's. See :doc:`megatron_lite_zero_mismatch` and
-``examples/grpo_trainer/run_qwen3_30b_a3b_zero_mismatch_megatron_lite.sh``,
-which pins the Megatron-LM commit that has it.
+``examples/grpo_trainer/run_qwen3_30b_a3b_zero_mismatch_megatron_lite.sh``.
 
 Further reading
 ---------------

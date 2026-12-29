@@ -1,6 +1,6 @@
 # Zero-mismatch RL with Megatron Lite's vLLM-aligned Qwen3-MoE
 
-Last updated: 12/23/2026.
+Last updated: 12/29/2026.
 
 Under `VLLM_BATCH_INVARIANT=1`, vLLM computes every token with kernels whose results do not depend on the rest of the
 batch. Megatron Lite (see [Megatron Agent Compose preview](megatron_lite_backend.rst)) has a second implementation of
@@ -35,7 +35,7 @@ another forward.
 | Component | Version |
 | --- | --- |
 | verl | main `4323e8ec7a9c02b8bdf7a0d9e52aa475219272f6` with this example |
-| Megatron-LM (Megatron Lite and `verl_mlite`) | `MEGATRON_COMMIT` in the example script: NVIDIA/Megatron-LM `dev` (`db4b0a081a`) with `qwen3_moe` `impl="vllm"` and `verl_mlite` on verl main |
+| Megatron-LM (Megatron Lite and `verl_mlite`) | NVIDIA/Megatron-LM `dev` `db4b0a081a39822d5b6749fd8dfe5b3e6205652a` with the 12 commits below |
 | vLLM | `0ee82a2db97fe8dfd4cdf0c2d087757f8d7d94d9` (vllm-project/vllm#72541; v0.36.0rc0 + 63 commits) |
 | AITER | `20732cb6ae0772cf3619d73458c77fc79b10b363` with ROCm/aiter#9335, #9336 and #9334 |
 | Base image | `rocm/primus:v26.10` (ROCm 10.3) |
@@ -43,17 +43,52 @@ another forward.
 The versions are for AMD gfx950 GPUs. On NVIDIA GPUs the script exports verl's batch-invariant cuBLAS settings instead
 of the ROCm ones; that path has not been validated.
 
+## Preparing Megatron-LM and the data
+
+`qwen3_moe` `impl="vllm"` and `verl_mlite` on verl main are 12 commits on top of Megatron-LM `dev`, not merged there yet:
+
+```bash
+git clone https://github.com/NVIDIA/Megatron-LM.git && cd Megatron-LM
+git checkout db4b0a081a39822d5b6749fd8dfe5b3e6205652a
+git fetch https://github.com/xiaohong42/Megatron-LM.git zd1229-qwen3-mlite
+git cherry-pick db4b0a081a39822d5b6749fd8dfe5b3e6205652a..FETCH_HEAD
+```
+
+Nothing has to be installed: the script puts the checkout on `PYTHONPATH`.
+
+The official [DAPO-Math-17k](../data/dapo_math_variants.md) file repeats every prompt 100 times. It runs as it is, but
+filtering its 1.8 million rows takes minutes at every start; keep the first row of each prompt:
+
+```python
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+table = pq.read_table("dapo-math-17k.parquet")
+seen, rows = set(), []
+for i, prompt in enumerate(table.column("prompt").to_pylist()):
+    key = tuple(message["content"] for message in prompt)
+    if key not in seen:
+        seen.add(key)
+        rows.append(i)
+pq.write_table(table.take(pa.array(rows)), "dapo-math-17k-dedup.parquet")  # 17,398 rows
+```
+
 ## Running the example
 
 ```bash
 MEGATRON_ROOT=/path/to/Megatron-LM MODEL_PATH=/path/to/Qwen3-30B-A3B \
-TRAIN_FILE=/path/to/dapo-math-17k.parquet \
+TRAIN_FILE=/path/to/dapo-math-17k-dedup.parquet \
   bash examples/grpo_trainer/run_qwen3_30b_a3b_zero_mismatch_megatron_lite.sh
 ```
 
-The script runs 4 steps of 64 prompts x 8 responses (up to 8192 tokens) on 8 GPUs; `SCALE=smoke` runs 3 steps of
-16 prompts x 4 responses (up to 4096 tokens) on 2 GPUs. `ENGINE_IMPL=lite` runs the same job on the native
-implementation, and `OPTIMIZER=fsdp2` switches the optimizer path. The Megatron Lite part is these settings:
+The script runs 4 steps of 64 prompts x 8 responses (up to 8192 tokens) on 4 GPUs; `SCALE=smoke` runs 3 steps of
+16 prompts x 4 responses (up to 4096 tokens) on 2 GPUs, and `NGPUS_PER_NODE` sets another number of GPUs.
+Parameters and optimizer states wait in host memory while the rollout runs: the 4-GPU run takes about 2.3 TB at its peak,
+some 525 GB per GPU.
+Parameters and optimizer states wait in host memory while the rollout runs: the 4-GPU run takes about 2.3 TB at its peak,
+some 525 GB per GPU.
+`ENGINE_IMPL=lite` runs the same job on the native implementation, and `OPTIMIZER=fsdp2` switches the optimizer path.
+The Megatron Lite part is these settings:
 
 | Setting | Why |
 | --- | --- |
@@ -71,6 +106,7 @@ own top-k softmax.
 
 ## Checking the mismatch counts
 
+Every step prints its metrics on one console line that starts with `step:`.
 `training/rollout_logprobs_mismatch_count` counts the response tokens whose rollout and trainer FP32 log-probs differ;
 with this setup it must be 0 at every step. The script takes one PPO mini-batch per step, so `actor/ppo_kl` and
 `actor/old_logprobs_mismatch_count` must be 0 too: the update's forward equals the old log-prob forward. With more
